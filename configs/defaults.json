@@ -1,0 +1,27 @@
+{
+  "roles": {
+    "explore": {"provider": "openai-codex", "model": "gpt-6-luna", "thinking": "high"},
+    "plan": {"provider": "openai-codex", "model": "gpt-6.2-sol", "thinking": "high"},
+    "plan_review": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"},
+    "code": {"provider": "openai-codex", "model": "gpt-6.2-sol", "thinking": "medium"},
+    "tests": {"provider": "openai-codex", "model": "gpt-6.1-sol", "thinking": "medium"},
+    "mini_review": {"provider": "openai-codex", "model": "gpt-6.2-astra", "thinking": "medium"},
+    "review": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"}
+  },
+  "format_correction": "direct",
+  "allow_single_writer": true,
+  "documentation": {"max_waves": 3, "max_parallel_writers": 2},
+  "automatic": {"roots": ["."]},
+  "checks": [
+    {"argv": ["sdlc", "structure"], "red_exit_codes": [1]}
+  ],
+  "timeout": 300,
+  "question_timeout": 300,
+  "limits": {
+    "files": 64,
+    "input_bytes": 2097152,
+    "output_bytes": 8388608,
+    "plan_retries": 1,
+    "repair_retries": 1
+  }
+}

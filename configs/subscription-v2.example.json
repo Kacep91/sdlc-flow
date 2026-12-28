@@ -1,0 +1,15 @@
+{
+  "roles": {
+    "explore": {"provider": "command-code", "model": "meta/muse-ember-1.1", "thinking": "low"},
+    "plan": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"},
+    "plan_review": {"provider": "claude-code", "model": "claude-opus-5-5", "thinking": "medium"},
+    "code": {"provider": "command-code", "model": "z-ai/glm-5.3-flash", "thinking": "low"},
+    "tests": {"provider": "command-code", "model": "deepseek/deepseek-v4.1-flash", "thinking": "low"},
+    "mini_review": {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "high"},
+    "review": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"}
+  },
+  "route_policy": {
+    "matrix": "subscription-v2",
+    "usage_credits_disabled": true
+  }
+}

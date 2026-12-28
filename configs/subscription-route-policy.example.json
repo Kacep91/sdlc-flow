@@ -1,0 +1,6 @@
+{
+  "route_policy": {
+    "matrix": "subscription-v1",
+    "usage_credits_disabled": true
+  }
+}

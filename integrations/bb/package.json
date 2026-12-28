@@ -1,0 +1,30 @@
+{
+  "name": "bb-plugin-flow-local",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": { "bbPluginSdk": "0.6.216" },
+  "scripts": {
+    "check:compat": "node check-compat.mjs",
+    "test": "node autonomy.test.mjs --require-artifacts",
+    "typecheck": "tsc --noEmit"
+  },
+  "bb": {
+    "name": "SDLC Flow",
+    "description": "Запускает Flow из треда и показывает ход работы. По умолчанию после проверок и двух одобрений применяет патч к проекту.",
+    "branding": { "icon": "Target" },
+    "server": "./server.ts",
+    "app": "./app.tsx",
+    "skills": ["skills"]
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "@types/node": "22.20.8",
+    "@types/react": "19.3.4",
+    "jsdom": "26.1.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typescript": "5.9.3"
+  }
+}
