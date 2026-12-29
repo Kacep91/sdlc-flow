@@ -16,6 +16,12 @@ def code(text):
     return {"status": "ok", "files": [{"path": "slug.py", "text": text}]}
 
 
+def red_config():
+    profile = flow.direct_config()
+    profile["roles"]["review"] = {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"}
+    return profile
+
+
 def requests(repo, role):
     return [c["request"] for c in repo.calls() if c["request"]["role"] == role]
 
@@ -32,6 +38,17 @@ class FlowQualityTest(unittest.TestCase):
         self.assertEqual(result.returncode, expected, result.stderr)
         self.assertEqual((out / "result.patch").exists(), expected == 0)
         return flow.journal(out)
+
+    def test_authors_and_reviewers_can_share_one_model(self):
+        repo = self.fixture()
+        profile = flow.direct_config()
+        roles = ("code", "tests", "mini_review", "review")
+        for role in roles:
+            profile["roles"][role] = profile["roles"]["code"]
+        self.run_flow(repo, profile)
+        for role in roles:
+            calls = [c["argv"] for c in repo.calls() if c["request"]["role"] == role]
+            self.assertEqual([args[args.index("--model") + 1] for args in calls], ["model-code"], role)
 
     def test_actual_authors_and_prior_rejection_after_fallback_and_correction(self):
         repo = routes.Fixture(self.tmp / "fallback")
@@ -71,6 +88,64 @@ class FlowQualityTest(unittest.TestCase):
                 for stage in ("check:1", "replay", "mini_review"):
                     self.assertEqual(sum(r["stage"] == stage and r["event"] == "started" for r in rows), int(repair))
                 self.assertFalse(requests(repo, "review"))
+
+    def test_unchanged_repair_never_rechecks_or_publishes_the_same_candidate(self):
+        for red in (True, False):
+            with self.subTest(red=red):
+                repo = self.fixture(str(red), code=code(flow.SOURCE if red else flow.CODE_TEXT + "# debug\n"),
+                                    red_advisor={"author": "code", "repair_paths": ["slug.py"]},
+                                    mini_review=[REJECTION, flow.happy_scenario()["mini_review"]])
+                rows = self.run_flow(repo, red_config(), 2)
+                self.assertEqual(rows[-1]["reason_code"], "repair_unchanged")
+                self.assertEqual(len(requests(repo, "code")), 2)
+                self.assertEqual(len(requests(repo, "mini_review")), 0 if red else 1)
+                self.assertFalse(requests(repo, "review"))
+                self.assertFalse((repo.root / "out/revision-1/candidate-2").exists())
+
+    def test_structure_repairs_only_the_reported_file_without_an_advisor(self):
+        for role in ("code", "tests"):
+            with self.subTest(role=role):
+                target = "broken.json"
+                responses = [{"status": "ok", "files": [{"path": target, "text": text}]} for text in ("{", "{}")]
+                repo = self.fixture(role, **{role: responses})
+                profile = flow.direct_config(checks=[STRUCTURE])
+                profile["write_paths"][role].append(target)
+                rows = self.run_flow(repo, profile)
+                self.assertEqual(rows[-1]["pi_usage"]["advisors"], 0)
+                repair = requests(repo, role)[1]["package"]
+                self.assertEqual(repair["write_paths"], [target])
+                self.assertEqual(repair["repair"]["check"]["failed_path"], target)
+                self.assertEqual([r["status"] for r in rows if r["stage"] == "check:1" and r["event"] == "finished"],
+                                 ["red", "ok"])
+                self.assertTrue(requests(repo, "mini_review") and requests(repo, "review"))
+
+    def test_long_check_output_is_bounded_for_repair_and_reviews_only(self):
+        for limit in (65536, 6144):
+            with self.subTest(limit=limit):
+                repo = self.fixture(str(limit), code=[code(flow.SOURCE), code(flow.CODE_TEXT)],
+                                    red_advisor={"author": "code", "repair_paths": ["slug.py"]})
+                profile = red_config()
+                profile["limits"]["input_bytes"] = limit
+                entry = profile["checks"][0]
+                entry["argv"][-1] = 'print("BEGIN" + "字" * 30000 + "END")\n' + flow.CHECK_SCRIPT
+                self.run_flow(repo, profile)
+                for i in (1, 2):
+                    local = repo.root / f"out/revision-1/candidate-{i}/checks.json"
+                    self.assertEqual(json.loads(local.read_text())[0]["stdout"], "BEGIN" + "字" * 30000 + "END\n")
+                repair = requests(repo, "code")[1]["package"]["repair"]["check"]
+                self.assertEqual(repair["exit_code"], 4)
+                reviews = [requests(repo, role)[0]["package"]["checks"][0] for role in ("mini_review", "review")]
+                for check in [repair, *reviews]:
+                    self.assertEqual(check["argv"], entry["argv"])
+                    if limit == 6144:
+                        self.assertNotIn("stdout", check)
+                        self.assertNotIn("stderr", check)
+                    else:
+                        self.assertLessEqual(len(check["stdout"].encode()), 4096)
+                        self.assertTrue(check["stdout"].startswith("BEGIN"))
+                        self.assertIn("[truncated]", check["stdout"])
+                        self.assertNotIn("\ufffd", check["stdout"])
+                        self.assertTrue(check["stdout"].endswith("END\n"))
 
     def test_amendment_queued_during_empty_write_is_applied(self):
         repo = self.fixture(files={"slug.py": flow.SOURCE.encode(), TEST_PATH: flow.TESTS_TEXT.encode()},
@@ -154,9 +229,7 @@ class FlowQualityTest(unittest.TestCase):
     def test_red_and_mini_share_the_repair_limit(self):
         repo = self.fixture(code=[code(flow.SOURCE), code(flow.CODE_TEXT + "# debug\n")],
                             red_advisor={"author": "code", "repair_paths": ["slug.py"]}, mini_review=REJECTION)
-        profile = flow.direct_config()
-        profile["roles"]["review"] = {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"}
-        rows = self.run_flow(repo, profile, 2)
+        rows = self.run_flow(repo, red_config(), 2)
         self.assertEqual(rows[-1]["reason_code"], "repair_limit")
         self.assertEqual(len(requests(repo, "code")), 2)
         self.assertEqual(len(requests(repo, "mini_review")), 1)

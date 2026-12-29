@@ -113,6 +113,8 @@ body = {key: value for key, value in answer.items() if not key.startswith("_")}
 if answer.get("_select_on_final") and request["package"].get("remaining_requests") == 0:
     body = {"status": "ok", "findings": ["selection from accumulated evidence"],
             "read": ["slug.py"], "code": ["slug.py"], "tests": ["tests/test_slug.py"]}
+if request["role"] == "explore" and body.get("status") == "ok" and '"tier"' in request["instruction"]:
+    body.setdefault("tier", "M")
 raw = answer.get("_assistant_text", json.dumps(body))
 if "_raw" in answer:
     sys.stdout.write(answer["_raw"])
@@ -122,6 +124,7 @@ message = {
     "role": "assistant",
     "provider": sys.argv[sys.argv.index("--provider") + 1],
     "model": sys.argv[sys.argv.index("--model") + 1],
+    "thinkingLevel": answer.get("_thinking", sys.argv[sys.argv.index("--thinking") + 1]),
     "content": [{"type": "text", "text": raw}],
     "stopReason": answer.get("_stop_reason", "stop"),
     "timestamp": 0,
@@ -1590,11 +1593,13 @@ class FlowAutonomyTest(unittest.TestCase):
     def test_rework_usage_and_final_refusal(self):
         initial = happy_scenario()
         reject = {"status": "reject", "reason": "Missing acceptance case"}
+        partial_tests = {"status": "ok", "files": [{"path": "tests/test_slug.py",
+                                                    "text": TESTS_TEXT.split("    def test_collapses")[0]}]}
         repo = self.fixture(
             plan=[{**initial["plan"], "_usage": {"totalTokens": 100}},
                   {**initial["plan"], "_usage": {"totalTokens": 11}}],
             plan_review=[reject, initial["plan_review"]],
-            tests=[initial["tests"], {**initial["tests"], "_usage": {"totalTokens": 13}}],
+            tests=[partial_tests, {**initial["tests"], "_usage": {"totalTokens": 13}}],
             mini_review=[{**reject, "repair_paths": ["tests/test_slug.py"]}, initial["mini_review"]],
             review=reject)
         _, _, prepared, task, config = repo.prepare()

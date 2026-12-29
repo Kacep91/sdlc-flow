@@ -14,7 +14,7 @@ func Discovery(docs, allowSingleWriter bool) string {
 		return ForRole("explore", docs)
 	}
 	if allowSingleWriter {
-		return discoveryInstruction + " Product changes require tests. For docs-only or tests-only tasks leave the unused writer list empty. Never invent work for a second writer. At least one list must be nonempty."
+		return discoveryInstruction + " Behavior changes require regression tests. For documentation, tests only, or a local change already covered by existing tests, leave the unused writer list empty. Never invent work for a second writer. At least one list must be nonempty."
 	}
 	return discoveryInstruction + " Both writer lists must be nonempty."
 }

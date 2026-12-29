@@ -12,6 +12,7 @@ import (
 )
 
 const (
+	tieredMatrix         = "tiered"
 	subscriptionMatrix   = "subscription-v1"
 	subscriptionMatrixV2 = "subscription-v2"
 	goProvider           = "opencode-go"
@@ -31,13 +32,11 @@ func (r modelRoute) selection() object {
 }
 
 func (r modelRoute) physical() string {
-	switch r.provider {
-	case ccProvider:
-		if r.model == "deepseek/deepseek-v4.1-flash" || r.model == "z-ai/glm-5.3-flash" {
-			return r.model[strings.IndexByte(r.model, '/')+1:]
-		}
+	model := strings.ToLower(r.model)
+	if strings.EqualFold(r.provider, ccProvider) && (model == "deepseek/deepseek-v4.1-flash" || model == "z-ai/glm-5.3-flash") {
+		return model[strings.IndexByte(model, '/')+1:]
 	}
-	return r.model
+	return model
 }
 
 var (
@@ -87,6 +86,20 @@ var subscriptionV2Routes = map[string][]modelRoute{
 }
 
 func (c *config) routesFor(lane string) []modelRoute {
+	if c.tiered() {
+		if lane == "format_advisor" || lane == "red_advisor" {
+			return []modelRoute{astra63}
+		}
+		selection, ok := c.roles[lane]
+		if !ok {
+			return nil
+		}
+		first := routeOf(selection)
+		if next, ok := c.fallbacks[lane]; ok && next != first {
+			return []modelRoute{first, next}
+		}
+		return []modelRoute{first}
+	}
 	if c.routeMatrix == subscriptionMatrixV2 {
 		return subscriptionV2Routes[lane]
 	}
@@ -197,9 +210,10 @@ func validCooldown(resets object) bool {
 
 var routeConflicts = map[string][]string{
 	"plan": {"plan_review"}, "plan_review": {"plan"},
-	"code":  {"tests", "mini_review", "review"},
-	"tests": {"code", "mini_review", "review"}, "mini_review": {"code", "tests", "review"},
-	"review": {"code", "tests", "mini_review"},
+	"code":  {"tests", "mini_review", "review", "extra_review"},
+	"tests": {"code", "mini_review", "review", "extra_review"}, "mini_review": {"code", "tests", "review"},
+	"review":       {"code", "tests", "mini_review", "extra_review"},
+	"extra_review": {"code", "tests", "review"},
 }
 
 func (s *routeState) claim(matrix string, reservation routeReservation, candidate modelRoute) string {
@@ -207,6 +221,9 @@ func (s *routeState) claim(matrix string, reservation routeReservation, candidat
 	defer s.mu.Unlock()
 	model := candidate.physical()
 	for _, other := range routeConflicts[reservation.owner] {
+		if matrix == tieredMatrix && slices.Contains(writers, reservation.owner) && slices.Contains(writers, other) {
+			continue
+		}
 		red := routeReservation{"red_advisor", other}
 		if s.used[red][model] || s.active[red][model] != 0 {
 			return "model_conflict"

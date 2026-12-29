@@ -96,6 +96,10 @@ func (w *workflow) recordRole(s step, inv invocation, answer any, corrected bool
 	c := w.checkpoint
 	entry := object{"stage": s.stage, "request_sha256": requestHash(inv), "selection": inv.selection,
 		"corrected": corrected, "response": answer}
+	if corrected {
+		_, hint, _ := strings.Cut(inv.guidance, correctionInstruction)
+		entry["hint"] = hint
+	}
 	if w.config.docs && s.stage == "code" {
 		entry["write_paths"] = slices.Clone(inv.writePaths)
 	}
@@ -113,20 +117,44 @@ func (w *workflow) recordRole(s step, inv invocation, answer any, corrected bool
 	}
 }
 
-func (w *workflow) recordRepair(s step, inv invocation, answer any) {
+// Сохраняем всю волну после завершения обоих авторов и до применения ответов.
+// При вопросе ни одна половина исправления не попадет в следующий кандидат.
+func (w *workflow) recordRepairs(jobs []roleJob, results []roleResult) {
 	c := w.checkpoint
+	if c == nil {
+		return
+	}
+	c.pendingRepair = nil
 	if c.entries == nil {
 		return
 	}
 	candidate := implementation(w.config.frozen.files, w.current)
-	entry := object{"stage": s.stage, "selection": inv.selection, "response": answer, "write_paths": inv.writePaths,
-		"candidate_sha256": deferredHash(jsonBytes(candidate))}
+	entries := make([]object, len(jobs))
+	for i, job := range jobs {
+		if !safeCheckpointResponse(results[i].repairResponse, w.config.automatic) {
+			c.entries = nil
+			return
+		}
+		entries[i] = object{"stage": job.role, "selection": results[i].route.selection(), "response": results[i].repairResponse, "write_paths": job.paths}
+	}
+	entry := entries[0]
+	entry["candidate_sha256"] = deferredHash(jsonBytes(candidate))
+	if len(entries) == 2 {
+		entry["second"] = entries[1]
+	}
 	c.size += len(jsonBytes(entry))
-	if c.size > checkpointLimit || len(c.repairs) >= checkpointRoles || !safeCheckpointResponse(answer, w.config.automatic) {
+	if c.size > checkpointLimit || len(c.repairs) >= checkpointRoles {
 		c.entries = nil
 		return
 	}
 	c.repairs = append(c.repairs, entry)
+}
+
+func repairEntries(entry object) []object {
+	if second, ok := entry["second"].(object); ok {
+		return []object{entry, second}
+	}
+	return []object{entry}
 }
 
 func (w *workflow) restoreRepairs(original sourceFiles, pack object) (object, int, error) {
@@ -135,26 +163,39 @@ func (w *workflow) restoreRepairs(original sourceFiles, pack object) (object, in
 		return nil, 1, nil
 	}
 	// После доработки проверяем последнюю версию. Иначе можно опубликовать уже отклоненный патч
-	for i, entry := range c.repairs {
-		stage := str(entry["stage"])
-		paths, _ := stringList(entry["write_paths"])
-		if entry["candidate_sha256"] != deferredHash(jsonBytes(implementation(original, w.current))) ||
-			!permittedRepairPaths(paths, w.config.writePaths[stage]) {
+	for i, wave := range c.repairs {
+		if wave["candidate_sha256"] != deferredHash(jsonBytes(implementation(original, w.current))) {
 			return nil, 0, invalidCheckpoint
 		}
-		spec := step{stage: stage, ref: object{"candidate_attempt": i + 1, "repair": true}}
-		steps, err := w.begin([]step{spec}, true, false)
+		entries := repairEntries(wave)
+		specs := make([]step, len(entries))
+		for j, entry := range entries {
+			stage := str(entry["stage"])
+			paths, _ := stringList(entry["write_paths"])
+			if !permittedRepairPaths(paths, w.config.writePaths[stage]) {
+				return nil, 0, invalidCheckpoint
+			}
+			specs[j] = step{stage: stage, ref: object{"candidate_attempt": i + 1, "repair": true}}
+		}
+		steps, err := w.begin(specs, true, false)
 		if err != nil {
 			return nil, 0, err
 		}
-		result, err := w.restoredResult(steps[0], invocation{writePaths: paths}, entry)
-		if err != nil {
-			return nil, 0, err
+		changed := false
+		for j, entry := range entries {
+			paths, _ := stringList(entry["write_paths"])
+			result, err := w.restoredResult(steps[j], invocation{writePaths: paths}, entry)
+			if err != nil {
+				return nil, 0, err
+			}
+			if err := w.finishRole(steps[j], result); err != nil {
+				return nil, 0, err
+			}
+			changed = w.applyChanges(w.current, steps[j].stage, result) || changed
 		}
-		if err := w.finishRole(steps[0], result); err != nil {
-			return nil, 0, err
+		if !changed {
+			return nil, 0, invalidCheckpoint
 		}
-		w.applyChanges(w.current, stage, result)
 	}
 	attempt := len(c.repairs) + 1
 	if pending := c.pendingRepair; pending != nil {
@@ -162,7 +203,12 @@ func (w *workflow) restoreRepairs(original sourceFiles, pack object) (object, in
 			return nil, 0, invalidCheckpoint
 		}
 		// После вопроса автора замечание остается открытым. Ревьюерам нужна уже исправленная версия
-		if pending["status"] == "mini_reject" {
+		if pending["status"] == "review_reject" {
+			if err := w.repairReview(original, w.current, pack, c.priorRejection, attempt); err != nil {
+				return nil, 0, err
+			}
+			attempt++
+		} else if pending["status"] == "mini_reject" {
 			problem := merge(c.priorRejection, object{"status": "mini_reject"})
 			paths, _ := stringList(pending["write_paths"])
 			if err := w.repair(str(pending["stage"]), paths, original, w.current, pack, problem, attempt, ""); err != nil {
@@ -178,7 +224,7 @@ func (w *workflow) resumeRole(s step, inv invocation, entry object) (roleResult,
 	selection := entry["selection"].(object)
 	route := routeOf(selection)
 	if entry["corrected"] == true {
-		inv.guidance += correctionInstruction
+		inv.guidance += correctionInstruction + str(entry["hint"])
 	}
 	if entry["stage"] != s.stage || entry["request_sha256"] != requestHash(inv.withRoute(route)) {
 		return roleResult{}, invalidCheckpoint
@@ -240,9 +286,9 @@ func checkpointEngine(c *config) (string, error) {
 		return "", err
 	}
 	instructions, routes := object{}, object{}
-	for _, lane := range slices.Concat(roles, []string{"red_advisor", "format_advisor"}) {
+	for _, lane := range slices.Concat(c.roleNames(), []string{"red_advisor", "format_advisor"}) {
 		instructions[lane] = prompts.ForRole(lane, c.docs)
-		if c.subscriptionRoutes {
+		if c.routed() {
 			var selections []object
 			for _, route := range c.routesFor(lane) {
 				selections = append(selections, route.selection())
@@ -364,7 +410,7 @@ func (w *workflow) loadCheckpoint(d *runDirectory, q deferredQuestion) error {
 		return changedEngine
 	}
 	routes := &routeState{}
-	if !w.config.subscriptionRoutes && (len(used) != 0 || len(cooldown) != 0) || !routes.restore(w.config, used) {
+	if !w.config.routed() && (len(used) != 0 || len(cooldown) != 0) || !routes.restore(w.config, used) {
 		return invalidCheckpoint
 	}
 	c := &roleCheckpoint{initial: initial, entries: entries, decisions: w.decisions, cooldown: cooldown, size: len(data),
@@ -372,7 +418,7 @@ func (w *workflow) loadCheckpoint(d *runDirectory, q deferredQuestion) error {
 	if !c.validEntries(w, routes, repairs, prior, pending) {
 		return invalidCheckpoint
 	}
-	if w.config.subscriptionRoutes {
+	if w.config.routed() {
 		w.routeState = routes
 	}
 	w.checkpoint, w.decisions = c, c.decisions[:initial]
@@ -408,7 +454,7 @@ func (w *workflow) checkpointResult(entry object, routes *routeState, paths []st
 	if err != nil || len(jsonBytes(entry["response"])) > w.config.outputLimit || !safeCheckpointResponse(entry["response"], w.config.automatic) {
 		return roleResult{}, invalidCheckpoint
 	}
-	if w.config.subscriptionRoutes {
+	if w.config.routed() {
 		if !slices.Contains(w.config.routesFor(stage), route) || !routes.used[routeReservation{stage, stage}][route.physical()] {
 			return roleResult{}, invalidCheckpoint
 		}
@@ -433,6 +479,12 @@ func (c *roleCheckpoint) validEntries(w *workflow, routes *routeState, repairs [
 		entry, _ := c.entries[id].(object)
 		stage := str(entry["stage"])
 		keys := "stage request_sha256 selection corrected response"
+		if entry["corrected"] == true {
+			keys += " hint"
+			if !hasText(entry["hint"]) || len(str(entry["hint"])) > 256 {
+				return false
+			}
+		}
 		paths := writes[stage]
 		if w.config.docs && stage == "code" {
 			keys += " write_paths"
@@ -482,7 +534,7 @@ func (c *roleCheckpoint) validEntries(w *workflow, routes *routeState, repairs [
 	if number <= len(c.entries) {
 		return len(repairs) == 0 && len(prior) == 0 && len(pending) == 0
 	}
-	if len(writes) == 0 || !slices.Contains([]string{"code", "tests", "mini_review", "review"}, str(last["stage"])) {
+	if len(writes) == 0 || !slices.Contains([]string{"code", "tests", "mini_review", "review", "extra_review"}, str(last["stage"])) {
 		return false
 	}
 	if w.config.docs && len(pages) != len(writes["code"]) {
@@ -494,30 +546,50 @@ func (c *roleCheckpoint) validEntries(w *workflow, routes *routeState, repairs [
 		}
 	}
 	for _, value := range repairs {
-		entry, err := fields(value, "stage selection response write_paths candidate_sha256", "checkpoint repair")
-		stage := str(entry["stage"])
+		const keys = "stage selection response write_paths"
+		entry, err := optionalFields(value, keys+" candidate_sha256", "second", "checkpoint repair")
 		hash := str(entry["candidate_sha256"])
-		paths, _ := stringList(entry["write_paths"])
-		if err != nil || len(hash) != 64 || !headID.MatchString(hash) || !permittedRepairPaths(paths, writes[stage]) {
+		if err != nil || len(hash) != 64 || !headID.MatchString(hash) {
 			return false
 		}
-		result, err := w.checkpointResult(entry, routes, paths)
-		if err != nil || result.status != "ok" {
-			return false
+		if value, ok := entry["second"]; ok {
+			second, err := fields(value, keys, "second repair")
+			if err != nil || !w.config.tiered() || entry["stage"] != "code" || second["stage"] != "tests" {
+				return false
+			}
+		}
+		for _, author := range repairEntries(entry) {
+			stage := str(author["stage"])
+			paths, _ := stringList(author["write_paths"])
+			if !permittedRepairPaths(paths, writes[stage]) {
+				return false
+			}
+			result, err := w.checkpointResult(author, routes, paths)
+			if err != nil || result.status != "ok" {
+				return false
+			}
 		}
 		c.repairs = append(c.repairs, entry)
 	}
 	if len(prior) > 0 {
 		paths, _ := stringList(prior["repair_paths"])
 		if len(prior) != 2 || !hasText(prior["reason"]) || !safeCheckpointResponse(prior, w.config.automatic) ||
-			!permittedRepairPaths(paths, writes["code"]) && !permittedRepairPaths(paths, writes["tests"]) {
+			!permittedRepairPaths(paths, writes["code"]) && !permittedRepairPaths(paths, writes["tests"]) &&
+				!(w.config.tiered() && permittedRepairPaths(paths, slices.Concat(writes["code"], writes["tests"]))) {
 			return false
 		}
 		c.priorRejection = prior
 	}
 	if slices.Contains(writers, str(last["stage"])) {
+		allowed := writes[str(last["stage"])]
+		if pending["status"] == "review_reject" {
+			if !w.config.tiered() {
+				return false
+			}
+			allowed = slices.Concat(writes["code"], writes["tests"])
+		}
 		if len(repairs) >= w.config.repairRetries || pending["stage"] != last["stage"] ||
-			!validPendingRepair(pending, prior, writes[str(last["stage"])], w.config.candidateChecks()) {
+			!validPendingRepair(pending, prior, allowed, w.config.candidateChecks()) {
 			return false
 		}
 		c.pendingRepair = pending
@@ -534,7 +606,7 @@ func validPendingRepair(pending, prior object, allowed []string, checks []check)
 		return false
 	}
 	switch pending["status"] {
-	case "mini_reject":
+	case "mini_reject", "review_reject":
 		rejected, _ := stringList(prior["repair_paths"])
 		return len(pending) == 4 && slices.Equal(paths, rejected)
 	case "red":
@@ -553,9 +625,11 @@ func (w *workflow) redRepairOwner(status string, checks []object, testsOnly bool
 	if len(checks) > 0 {
 		last = checks[len(checks)-1]
 	}
-	docsPaths := w.config.writePaths["code"]
-	if path, ok := last["failed_path"]; ok && w.config.docs {
-		docsPaths = []string{str(path)}
+	var targets []string
+	if path, ok := last["failed_path"]; ok {
+		targets = []string{str(path)}
+	} else if w.config.docs {
+		targets = w.config.writePaths["code"]
 	}
 	if c := w.checkpoint; c != nil && c.pendingRepair != nil {
 		pending := c.pendingRepair
@@ -570,16 +644,17 @@ func (w *workflow) redRepairOwner(status string, checks []object, testsOnly bool
 		if !permittedRepairPaths(paths, w.config.writePaths[author]) || testsOnly && author != "tests" {
 			return "", nil, invalidCheckpoint
 		}
-		if w.config.docs && (author != "code" || !slices.Equal(paths, docsPaths)) {
+		if w.config.docs && author != "code" || targets != nil && !slices.Equal(paths, targets) {
 			return "", nil, changedRed
 		}
 		return author, paths, nil
 	}
-	if w.config.docs {
-		if !permittedRepairPaths(docsPaths, w.config.writePaths["code"]) {
-			return "", nil, w.stopFor("repair_unresolved", "Проверка документации указала страницу вне задания")
+	if targets != nil {
+		author, err := w.repairAuthor(targets)
+		if err != nil || testsOnly && author != "tests" || w.config.docs && author != "code" {
+			return "", nil, w.stopFor("repair_unresolved", "Проверка указала файл за пределами разрешенной доработки")
 		}
-		return "code", docsPaths, nil
+		return author, targets, nil
 	}
 	if testsOnly {
 		return "tests", w.config.writePaths["tests"], nil

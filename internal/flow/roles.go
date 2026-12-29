@@ -33,6 +33,7 @@ type invocation struct {
 	hasMaterials bool
 }
 type roleResult struct {
+	repairResponse any
 	status         string
 	parsed         any
 	process        object
@@ -44,7 +45,7 @@ type roleResult struct {
 }
 type changes = map[string][]byte
 
-type miniRejection struct {
+type reviewRejection struct {
 	reason      string
 	repairPaths []string
 }
@@ -74,6 +75,7 @@ type piFailure struct {
 	code string
 	kind string
 	line int
+	hint string
 }
 
 func (e piFailure) Error() string {
@@ -124,7 +126,7 @@ func reportPiModel(model string) bool {
 	return true
 }
 
-func piResponse(output []byte, selection object, expectedImages []imageProof, usage *piCallUsage, routeQuota bool) (any, error) {
+func piResponse(output []byte, selection object, expectedImages []imageProof, usage *piCallUsage, routeQuota, requireThinking bool) (any, error) {
 	if len(output) == 0 {
 		return nil, protocolFailure("termination", 0)
 	}
@@ -240,6 +242,9 @@ func piResponse(output []byte, selection object, expectedImages []imageProof, us
 		}
 		return nil, protocolFailure("termination", messageLine)
 	}
+	if level, present := message["thinkingLevel"]; (present || requireThinking) && level != selection["thinking"] {
+		return nil, protocolFailure("thinking", messageLine)
+	}
 	if model := str(message["model"]); reportPiModel(model) {
 		usage.model = model
 		if counters, ok := message["usage"].(object); ok {
@@ -249,7 +254,7 @@ func piResponse(output []byte, selection object, expectedImages []imageProof, us
 		}
 	}
 	usage.complete = true
-	assistantFailure := piFailure{code: piAssistantResponse}
+	assistantFailure := piFailure{code: piAssistantResponse, hint: "Expected a single JSON object with no markdown or surrounding text."}
 	content, ok := message["content"].([]any)
 	if !ok {
 		return nil, assistantFailure
@@ -291,7 +296,7 @@ func emptyQuotaOutput(message object) bool {
 	return true
 }
 
-func validateResponse(role string, v any, writePaths []string, subAuto bool) (string, any, error) {
+func validateResponse(role string, v any, writePaths []string, tiered bool) (string, any, error) {
 	response, ok := v.(object)
 	if !ok {
 		return "", nil, errors.New("response must be a JSON object")
@@ -303,14 +308,21 @@ func validateResponse(role string, v any, writePaths []string, subAuto bool) (st
 		}
 		return status, response["answer"], nil
 	}
+	// В структурированном ответе пустой список равнозначен отсутствию путей.
+	if paths, ok := response["repair_paths"].([]any); tiered && patchReviewer(role) && ok && len(paths) == 0 {
+		response = maps.Clone(response)
+		delete(response, "repair_paths")
+	}
 	if status == "question" {
 		question, err := parseQuestion(response)
 		return status, question, err
 	}
 	if slices.Contains(reviewers, role) {
-		miniReject := role == "mini_review" && status == "reject"
+		_, pathsProvided := response["repair_paths"]
+		repairable := status == "reject" && (role == "mini_review" ||
+			tiered && patchReviewer(role) && pathsProvided)
 		keys := "status reason"
-		if miniReject {
+		if repairable {
 			keys += " repair_paths"
 		}
 		if _, err := fields(response, keys, role); err != nil {
@@ -320,7 +332,7 @@ func validateResponse(role string, v any, writePaths []string, subAuto bool) (st
 			return "", nil, errors.New("invalid review decision")
 		}
 
-		if miniReject {
+		if repairable {
 			paths, ok := stringList(response["repair_paths"])
 			if !ok || len(paths) == 0 || len(pathSet(paths)) != len(paths) {
 				return "", nil, errors.New("repair_paths must be a nonempty array of unique paths")
@@ -330,12 +342,12 @@ func validateResponse(role string, v any, writePaths []string, subAuto bool) (st
 					return "", nil, fmt.Errorf("invalid repair path: %s", pythonRepr(path))
 				}
 			}
-			return status, miniRejection{reason: str(response["reason"]), repairPaths: paths}, nil
+			return status, reviewRejection{reason: str(response["reason"]), repairPaths: paths}, nil
 		}
 		return status, response["reason"], nil
 	}
 	if role == "explore" && (status == "search" || status == "read" || response["code"] != nil) {
-		return parseDiscovery(response, subAuto)
+		return parseDiscovery(response)
 	}
 	if status != "ok" {
 		return "", nil, errors.New("expected ok or question")
@@ -397,6 +409,13 @@ func configuredRole(role string) string {
 		return "explore"
 	}
 	return role
+}
+
+func withoutCheckOutput(report object) object {
+	short := maps.Clone(report)
+	delete(short, "stdout")
+	delete(short, "stderr")
+	return short
 }
 
 func (w *workflow) buildRoleInvocation(role string, pack, ref object, writePaths []string, continuation object) (step, invocation, error) {
@@ -474,7 +493,12 @@ func (w *workflow) buildRoleInvocation(role string, pack, ref object, writePaths
 			return step{}, invocation{}, err
 		}
 	}
-	if role == "mini_review" {
+	if w.config.tiered() && patchReviewer(role) {
+		instruction += " " + prompts.ReviewAnswer + prompts.TierReview
+		if pack["tests_only"] == true {
+			instruction += " Compare against previous_plan to verify that this tests-only revision preserves the approved behavior and interfaces."
+		}
+	} else if role == "mini_review" {
 		instruction += " " + prompts.MiniReviewAnswer
 		if pack["prior_rejection"] != nil {
 			instruction += " Verify the prior_rejection was resolved and inspect the repair for new risks. Reject any remaining material defect."
@@ -489,6 +513,20 @@ func (w *workflow) buildRoleInvocation(role string, pack, ref object, writePaths
 		instruction += prompts.OldCodeReview
 	}
 	if slices.Contains(writers, role) {
+		// Ревьюерам остаётся весь снимок. Автору достаточно общих исходников
+		// и его целей. Для доработки нужен целый проверенный кандидат.
+		if w.sharedInputs != nil && !w.config.docs && pack["implementation"] == nil {
+			baseline, _ := pack["baseline"].(object)
+			files, _ := baseline["files"].([]object)
+			selected := []object{}
+			for _, file := range files {
+				name := str(file["path"])
+				if w.sharedInputs[name] || slices.Contains(writePaths, name) {
+					selected = append(selected, file)
+				}
+			}
+			pack = merge(pack, object{"baseline": merge(baseline, object{"files": selected})})
+		}
 		instruction += " " + prompts.WriteAnswer
 		pack = merge(pack, object{"write_paths": writePaths})
 		if repair, ok := pack["repair"].(object); ok {
@@ -521,8 +559,38 @@ func (w *workflow) buildRoleInvocation(role string, pack, ref object, writePaths
 	if role == "explore" && w.autoTree != nil {
 		instruction = prompts.Discovery(w.config.docs, w.config.allowSingleWriter) + " Use prior product decisions and question_response if present; never quote private answers."
 	}
+	if w.config.tiered() {
+		switch role {
+		case "explore":
+			instruction = prompts.TierDiscovery(instruction)
+		case "amend_analysis":
+			instruction += prompts.TierAmendment
+		case "plan":
+			if pack["tier"] == "S" {
+				instruction += " Keep the plan short. Cover only the local change, its contract and required checks."
+			}
+		}
+		if pack["tier"] != nil {
+			ref = merge(ref, object{"tier": pack["tier"]})
+		}
+	}
 	request := object{"role": role, "task": w.task, "instruction": instruction, "package": pack}
 	payload := jsonBytes(request)
+	// Если даже выдержки не помещаются, оставляем команды, коды выхода и путь ошибки.
+	if len(payload)+imageBytes > w.config.inputLimit {
+		repair, _ := pack["repair"].(object)
+		if report, ok := repair["check"].(object); ok {
+			request["package"] = merge(pack, object{"repair": merge(repair, object{"check": withoutCheckOutput(report)})})
+			payload = jsonBytes(request)
+		} else if reports, ok := pack["checks"].([]object); ok && (role == "mini_review" || role == "review" || role == "extra_review") {
+			short := make([]object, len(reports))
+			for i, report := range reports {
+				short[i] = withoutCheckOutput(report)
+			}
+			request["package"] = merge(pack, object{"checks": short})
+			payload = jsonBytes(request)
+		}
+	}
 	inv := invocation{payload: payload, system: prompt, guidance: "Use only the supplied JSON package.",
 		writePaths: writePaths, images: materials.images, imageProof: proofs, hasMaterials: hasMaterials}
 	return step{stage: role, inputBytes: len(payload) + imageBytes, ref: ref,
@@ -561,6 +629,16 @@ func (w *workflow) firstInputFits(head string, files sourceFiles, task []byte, b
 }
 
 func (w *workflow) prepareRole(role string, pack, ref object, writePaths []string, continuation object) (step, invocation, error) {
+	if c := w.checkpoint; c != nil && ref["repair"] == true && continuation == nil && c.pendingRepair["stage"] == role {
+		if len(w.decisions) == 0 {
+			return step{}, invocation{}, invalidCheckpoint
+		}
+		decision := w.decisions[len(w.decisions)-1]
+		if decision["stage"] != role || !permittedRepairPaths(writePaths, w.config.writePaths[role]) {
+			return step{}, invocation{}, invalidCheckpoint
+		}
+		continuation = object{"id": decision["id"], "question": decision["question"], "choices": decision["choices"], "response": decision["response"]}
+	}
 	s, inv, err := w.buildRoleInvocation(role, pack, ref, writePaths, continuation)
 	if err != nil {
 		return step{}, invocation{}, err
@@ -604,7 +682,7 @@ const (
 )
 
 func (w *workflow) astraReviewsCandidate() bool {
-	if w.config.subscriptionRoutes {
+	if w.config.routed() {
 		return slices.Contains(w.config.routesFor("review"), astra63)
 	}
 	for _, role := range []string{"mini_review", "review"} {
@@ -618,7 +696,7 @@ func (w *workflow) astraReviewsCandidate() bool {
 
 func (w *workflow) adviseRedRepair(pack, candidate, problem object, checkID string) (string, []string, error) {
 	if !w.astraReviewsCandidate() {
-		return "", nil, w.stopFor("repair_reviewer_missing", "Для доработки после RED назначьте openai-codex/gpt-6.3-astra на роль mini_review или review")
+		return "", nil, w.stopFor("repair_reviewer_missing", stageFailure("repair_reviewer_missing", ""))
 	}
 	liveAnswer := len(w.decisions) != 0 && (w.deferred == nil || w.deferred.retryFrom == "")
 	if liveAnswer || w.hasOpenQuestionOrAmendment() {
@@ -694,7 +772,7 @@ func (w *workflow) readPiResponse(result processResult, processErr error, select
 	if processErr != nil || result.code != 0 {
 		return nil, piFailure{code: piProcess}
 	}
-	return piResponse(result.stdout, selection, images, &usage, w.routeState != nil)
+	return piResponse(result.stdout, selection, images, &usage, w.routeState != nil, w.config.tiered())
 }
 
 func (w *workflow) invokeRole(ctx context.Context, s step, inv invocation) (roleResult, error) {
@@ -745,7 +823,7 @@ func (w *workflow) invokeRole(ctx context.Context, s step, inv invocation) (role
 			return result, err
 		}
 	}
-	inv.guidance += correctionInstruction
+	inv.guidance += correctionInstruction + " " + failure.hint
 	var corrected roleResult
 	var retryErr error
 	if w.routeState != nil {
@@ -827,7 +905,7 @@ func (w *workflow) invokeOnce(ctx context.Context, s step, inv invocation, kind 
 	var answer any
 	var err, responseErr error
 	if w.routeState != nil && inv.selection["provider"] == claudeProvider {
-		process, answer, responseErr = w.callClaude(ctx, inv)
+		process, answer, responseErr = w.callClaude(ctx, s.stage, inv)
 	} else {
 		process, err = w.runMaterialRole(ctx, inv)
 		answer, responseErr = w.readPiResponse(process, err, inv.selection, inv.imageProof, kind)
@@ -850,7 +928,7 @@ func (w *workflow) invokeOnce(ctx context.Context, s step, inv invocation, kind 
 		if !w.checkpoint.authorsDone {
 			w.recordRole(s, inv, answer, kind == piCorrectionCall)
 		} else if s.ref["repair"] == true && result.status == "ok" {
-			w.recordRepair(s, inv, answer)
+			result.repairResponse = answer
 		}
 	}
 	return result, err
@@ -872,7 +950,27 @@ func (w *workflow) validateRoleResult(s step, inv invocation, result roleResult,
 			delete(response, "waves")
 			answer = response
 		}
-		status, parsed, err = validateResponse(s.stage, answer, inv.writePaths, s.stage == "explore" && w.autoTree != nil && w.config.subscriptionRoutes)
+		role := s.stage
+		classify := w.config.tiered() && role == "explore" && response["status"] == "ok"
+		if classify {
+			stripped := maps.Clone(response)
+			delete(stripped, "tier")
+			answer = stripped
+		}
+		status, parsed, err = validateResponse(role, answer, inv.writePaths, w.config.tiered())
+		if err == nil && classify {
+			tier := str(response["tier"])
+			if !validTier(tier) {
+				err = errors.New("tier must be S, M or L")
+			} else {
+				scope := parsed.(object)
+				code, tests := w.config.writePaths["code"], w.config.writePaths["tests"]
+				if scope["action"] == "ok" {
+					code, tests = scope["code"].([]string), scope["tests"].([]string)
+				}
+				scope["tier"] = effectiveTier(tier, slices.Concat(code, tests))
+			}
+		}
 		if err == nil && scheduled {
 			parsed.(object)["waves"] = waves
 		}
@@ -884,13 +982,31 @@ func (w *workflow) validateRoleResult(s step, inv invocation, result roleResult,
 		}
 	}
 	if err != nil {
-		failure := piFailure{code: piRoleSchema}
+		// В подсказку попадает только тип ошибки. Путь, текст ответа и приватные
+		// данные могут быть частью сообщения валидатора после двоеточия.
+		hint, _, _ := strings.Cut(err.Error(), ":")
+		var invalid invalidFields
+		if errors.As(err, &invalid) {
+			hint = "expected exactly these fields in " + invalid.label + ": " + invalid.expected
+			if w.config.tiered() && s.stage == "explore" && strings.Contains(invalid.expected, "findings") {
+				hint += " tier"
+			}
+		}
+		failure := piFailure{code: piRoleSchema, hint: "Validation failed: " + hint + "."}
 		response, _ := answer.(object)
 		// Если путь запрещен, не просим модель исправить даже явно неверный формат ответа
 		if s.stage == "mini_review" && response["status"] == "reject" {
 			paths, _ := stringList(response["repair_paths"])
-			if _, scopeErr := w.miniRepairAuthor(paths); scopeErr != nil {
+			if _, scopeErr := w.repairAuthor(paths); scopeErr != nil {
 				return result, w.stopFor("repair_unresolved", "mini_review: repair outside permitted scope")
+			}
+		}
+		if w.config.tiered() && patchReviewer(s.stage) {
+			paths, _ := stringList(response["repair_paths"])
+			for _, name := range paths {
+				if _, scopeErr := w.repairAuthor([]string{name}); scopeErr != nil {
+					failure.kind = "scope"
+				}
 			}
 		}
 		if slices.Contains(writers, s.stage) {
@@ -934,12 +1050,18 @@ func (w *workflow) finishRole(s step, result roleResult) error {
 	if s.stage == "explore" && w.autoTree != nil && result.status == "ok" {
 		details["discovery_action"] = result.parsed.(object)["action"]
 	}
+	if s.stage == "explore" && result.status == "ok" && w.config.tiered() && result.parsed.(object)["tier"] != nil {
+		details["tier"] = result.parsed.(object)["tier"]
+	}
 	privateInput := w.deferred != nil || w.hasPrivateRoleInput()
+	rejection, repairable := result.parsed.(reviewRejection)
 	switch {
-	case s.stage == "mini_review" && result.status == "reject":
-		rejection := result.parsed.(miniRejection)
-		details["reason_code"] = "mini_reject"
-		if _, err := w.miniRepairAuthor(rejection.repairPaths); err == nil || !privateInput {
+	case repairable:
+		details["reason_code"] = "review_reject"
+		if s.stage == "mini_review" {
+			details["reason_code"] = "mini_reject"
+		}
+		if _, err := w.repairAuthor(rejection.repairPaths); err == nil || !privateInput {
 			details["repair_paths"] = rejection.repairPaths
 		}
 		if !privateInput {
@@ -948,6 +1070,9 @@ func (w *workflow) finishRole(s step, result roleResult) error {
 	case slices.Contains([]string{"approve", "reject"}, result.status):
 		if result.status == "reject" {
 			details["reason_code"] = s.stage + "_reject"
+			if s.stage == "extra_review" {
+				details["reason_code"] = "review_reject"
+			}
 		}
 		if !privateInput {
 			details["summary"] = result.parsed
@@ -1076,46 +1201,33 @@ func (w *workflow) continueRole(s step, result roleResult, pack object, allowAme
 }
 
 func (w *workflow) role(role string, pack object, allowAmend bool, ref object, writePaths []string) (roleResult, error) {
-	var answer object
-	if c := w.checkpoint; c != nil && c.pendingRepair != nil && ref["repair"] == true {
-		if len(w.decisions) == 0 {
-			return roleResult{}, invalidCheckpoint
-		}
-		decision := w.decisions[len(w.decisions)-1]
-		if decision["stage"] != role || !permittedRepairPaths(writePaths, w.config.writePaths[role]) {
-			return roleResult{}, invalidCheckpoint
-		}
-		answer = object{"id": decision["id"], "question": decision["question"], "choices": decision["choices"], "response": decision["response"]}
-	}
-	s, result, err := w.roleAttempt(role, pack, allowAmend, ref, writePaths, answer)
+	s, result, err := w.roleAttempt(role, pack, allowAmend, ref, writePaths, nil)
 	if err != nil {
 		return roleResult{}, err
 	}
 	return w.continueRole(s, result, pack, allowAmend, ref, writePaths)
 }
 
-type writerJob struct {
+type roleJob struct {
 	role      string
 	pack, ref object
 	paths     []string
 }
 
 func (w *workflow) authors(pack object, testsOnly bool) error {
-	var jobs []writerJob
+	var jobs []roleJob
 	for _, role := range writers {
 		if (testsOnly && role == "code") || (w.autoTree != nil && w.config.allowSingleWriter && len(w.config.writePaths[role]) == 0) {
 			continue
 		}
-		jobs = append(jobs, writerJob{role: role, pack: pack, paths: w.config.writePaths[role]})
+		jobs = append(jobs, roleJob{role: role, pack: pack, paths: w.config.writePaths[role]})
 	}
 	return w.runWriters(jobs, w.current)
 }
 
-func (w *workflow) runWriters(jobs []writerJob, files sourceFiles) error {
-	specs := make([]step, len(jobs))
-	invocations := make([]invocation, len(jobs))
+func (w *workflow) runWriters(jobs []roleJob, files sourceFiles) error {
 	assigned := stringSet{}
-	for i, job := range jobs {
+	for _, job := range jobs {
 		if !slices.Contains(writers, job.role) || !permittedRepairPaths(job.paths, w.config.writePaths[job.role]) {
 			return errors.New("Для автора указана недопустимая роль или список файлов")
 		}
@@ -1125,15 +1237,32 @@ func (w *workflow) runWriters(jobs []writerJob, files sourceFiles) error {
 			}
 			assigned[name] = true
 		}
+	}
+	results, err := w.runBatch(jobs)
+	for i, result := range results {
+		if result.status == "ok" {
+			w.applyChanges(files, jobs[i].role, result)
+		}
+	}
+	return err
+}
+
+// Сначала запускаем независимые роли на одной версии входа. Применяем ответы
+// только после завершения всей группы, включая возможные вопросы.
+func (w *workflow) runBatch(jobs []roleJob) ([]roleResult, error) {
+	results := make([]roleResult, len(jobs))
+	specs := make([]step, len(jobs))
+	invocations := make([]invocation, len(jobs))
+	for i, job := range jobs {
 		spec, inv, err := w.prepareRole(job.role, job.pack, job.ref, job.paths, nil)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		specs[i], invocations[i] = spec, inv
 	}
 	steps, err := w.begin(specs, true, true)
 	if err != nil {
-		return errors.Join(err, w.cancelAuthors())
+		return results, errors.Join(err, w.cancelAuthors())
 	}
 	ctx, cancel := context.WithCancel(w.ctx)
 	defer cancel()
@@ -1183,7 +1312,7 @@ func (w *workflow) runWriters(jobs []writerJob, files sourceFiles) error {
 			questions = append(questions, done)
 			continue
 		default:
-			w.applyChanges(files, s.stage, result)
+			results[done.index] = result
 			journalErr = w.finishRole(s, result)
 		}
 		if journalErr != nil {
@@ -1193,7 +1322,17 @@ func (w *workflow) runWriters(jobs []writerJob, files sourceFiles) error {
 		delete(w.activeAuthors, id)
 	}
 	if err := errors.Join(journalErr, w.ctx.Err(), cause); err != nil {
-		return errors.Join(err, w.cancelAuthors())
+		return results, errors.Join(err, w.cancelAuthors())
+	}
+
+	// Блокирующий отказ завершает ревью без лишнего вопроса от другой модели.
+	if len(questions) > 0 {
+		for _, result := range results {
+			if reason, ok := result.parsed.(string); ok && result.status == "reject" {
+				err := w.stopFor("review_reject", w.reviewRejection("review: reject", reason))
+				return results, errors.Join(err, w.cancelAuthors())
+			}
+		}
 	}
 
 	// Все запросы партии уже завершены. Теперь можно принимать решения по порядку заданий
@@ -1218,11 +1357,11 @@ func (w *workflow) runWriters(jobs []writerJob, files sourceFiles) error {
 					delete(w.activeAuthors, str(s.ref["attempt_id"]))
 				}
 			}
-			return errors.Join(err, w.cancelAuthors())
+			return results, errors.Join(err, w.cancelAuthors())
 		}
-		w.applyChanges(files, job.role, result)
+		results[queued.index] = result
 	}
-	return nil
+	return results, nil
 }
 
 func (w *workflow) cancelAuthors() error {

@@ -3,16 +3,18 @@ import { lstat, open, opendir } from "node:fs/promises";
 import { join } from "node:path";
 import type { RunReport } from "./RunAnalytics.js";
 
-export const stages = ["explore", "plan", "plan_review", "code", "tests", "checks", "replay", "mini_review", "review", "publish", "apply", "amend_analysis"] as const;
+export const stages = ["explore", "plan", "plan_review", "code", "tests", "checks", "replay", "mini_review", "review", "extra_review", "publish", "apply", "amend_analysis"] as const;
 export const outcomes = ["ok", "approve", "reject", "red", "question", "unknown", "stopped", "cancelled"] as const;
 export const reasonCodes = [
+  "subscription_routes_unavailable", "claude_process", "claude_subscription_required", "claude_event_protocol",
+  "claude_image_attestation", "claude_usage_credits_enabled",
   "pi_process", "pi_event_protocol", "pi_assistant_response", "pi_role_schema", "cancelled", "check_failure", "check_exit",
-  "check_red", "mini_reject", "plan_review_reject", "review_reject", "plan_retry_limit", "repair_limit", "repair_unresolved",
+  "check_red", "mini_reject", "plan_review_reject", "review_reject", "plan_retry_limit", "repair_limit", "repair_unchanged", "repair_unresolved",
   "repair_private_context", "repair_reviewer_missing", "discovery_scope", "docs_plan", "docs_incomplete", "docs_draft",
   "question_wait_disabled", "question_expired", "question_repeated", "amendment_scope", "amendment_unknown", "amendment_format", "amendment_package",
   "bundle_limit", "images_unsupported", "empty_patch", "source_changed", "apply_conflict", "apply_partial",
 ] as const;
-export const protocolKinds = ["json", "sequence", "retry", "identity", "termination", "length"] as const;
+export const protocolKinds = ["json", "sequence", "retry", "identity", "thinking", "termination", "length"] as const;
 export const amendmentStates = ["queued", "analyzed", "incompatible", "forwarded", "applied", "not_applied", "unknown"] as const;
 type Stage = typeof stages[number];
 type Outcome = typeof outcomes[number];
@@ -21,7 +23,7 @@ type DocsLabel = { waves: number; pending?: true } & (
   { phase: "write"; wave: number; writer: number; writers: number } |
   { phase: "navigation"; writer: 1; writers: 1 }
 );
-type AttemptLabel = { stage: Stage; revision: number; attempt: number; check: number | null; docs?: DocsLabel };
+type AttemptLabel = { stage: Stage; revision: number; attempt: number; check: number | null; tier?: "S" | "M" | "L"; docs?: DocsLabel };
 export type Attempt = AttemptLabel & {
   state: Outcome | "running"; superseded: boolean; durationMs: number | null; liveStartMs: number | null;
 };
@@ -98,7 +100,7 @@ export type Journal = Projection & {
   recovery?: Recovery;
 };
 
-const agents = new Set<Stage>(["explore", "plan", "plan_review", "code", "tests", "mini_review", "review", "amend_analysis"]);
+const agents = new Set<Stage>(["explore", "plan", "plan_review", "code", "tests", "mini_review", "review", "extra_review", "amend_analysis"]);
 export const structuralId = /^[A-Za-z0-9_-]{1,64}$/u;
 export const revisionNumber = (value: unknown): value is number => unsigned(value) && value >= 1 && value <= 4096;
 const screenshotPath = /^revision-([1-9][0-9]{0,3})\/candidate-([1-9][0-9]{0,3})\/artifacts-([1-9][0-9]{0,3})\/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\.(?:png|jpe?g)$/u;
@@ -269,7 +271,7 @@ async function readTimingMarks(out: string, rows: readonly Entry[]): Promise<Map
 
 const timeGroups = {
   explore: "Разведка", plan: "План и его ревью", plan_review: "План и его ревью", code: "Код и тесты", tests: "Код и тесты",
-  checks: "Проверка и воспроизведение", replay: "Проверка и воспроизведение", mini_review: "Ревью результата", review: "Ревью результата",
+  checks: "Проверка и воспроизведение", replay: "Проверка и воспроизведение", mini_review: "Ревью результата", review: "Ревью результата", extra_review: "Ревью результата",
   amend_analysis: "Анализ дополнений", publish: "Публикация", apply: "Применение изменений",
 } satisfies Record<Stage, string>;
 const reportNumbers = new Intl.NumberFormat("ru-RU");
@@ -687,7 +689,7 @@ function resultOverview(candidateAttempt: number, evidence: ResultEvidence, patc
 }
 
 function makeRunReport(revision: number, candidateAttempt: number, all: readonly LabeledAttempt[], counts: ReportUsage,
-  evidence: ResultEvidence, patch: Buffer): RunReportData {
+  evidence: ResultEvidence, patch: Buffer, tier: AttemptLabel["tier"]): RunReportData {
   const { usage, main, askCalls, hasAsk, askPartial } = counts;
   let searches = 0, reads = 0, selections = 0;
   const notes: string[] = [];
@@ -697,6 +699,7 @@ function makeRunReport(revision: number, candidateAttempt: number, all: readonly
   const attempts = new Set<string>();
   const repairs = new Set<string>();
   const rejectedPlans = new Set<number>();
+  const rejectedPatches = new Set<string>();
   const causes = new Map<string, number>();
   const cause = (label: string, count = 1) => causes.set(label, (causes.get(label) ?? 0) + count);
   if (revision > 1) cause("уточнение задачи", revision - 1);
@@ -720,8 +723,11 @@ function makeRunReport(revision: number, candidateAttempt: number, all: readonly
     if (stage === "checks") attempts.add(key);
     if ((stage === "code" || stage === "tests") && started.repair === true && started.continuation_of === undefined) repairs.add(key);
     if (stage === "checks" && finished?.status === "red" && finished.reason_code === "check_red") cause("проверка не прошла");
+    if ((stage === "review" || stage === "extra_review") && finished?.status === "reject" &&
+      finished.reason_code === "review_reject") rejectedPatches.add(key);
     if (stage === "mini_review" && finished?.status === "reject" && finished.reason_code === "mini_reject") cause("патч вернули после предварительного ревью");
   }
+  if (rejectedPatches.size) cause("патч вернули после ревью", rejectedPatches.size);
   if (causes.size) notes.push(`Причины переделок: ${[...causes].map(([label, count]) => `${label} (${format(count)})`).join(", ")}`);
   if (searches || reads || selections) notes.push(`Разведка · поиск ${searches} · чтение ${reads} · выбор файлов ${selections}`);
   if (askPartial) notes.push("Расход на вопросы пользователя учтён частично. Когда получите ответ, откройте отчёт заново");
@@ -734,6 +740,9 @@ function makeRunReport(revision: number, candidateAttempt: number, all: readonly
     notes.push(`${model.model} · вызовов: ${format(model.calls)} · токены: ${model.measured
       ? `${format(model.tokens)} (${format(model.measured)} из ${format(model.calls)} вызовов)` : "не измерены"}`);
   }
+  const reviews = tier === undefined ? ["Предварительное ревью", "Финальное ревью"] : [
+    ...(tier === "S" ? [] : ["Ревью плана"]), "Ревью патча", ...(tier === "L" ? ["Дополнительное ревью патча"] : []),
+  ];
   const checkCount = evidence.passedChecks;
   const checks = evidence.structureOnly ? "Проверена только структура." : `Подтверждённых проверок: ${format(checkCount)}.`;
   const result = evidence.projectApplied ? "Изменения применены к проекту." :
@@ -759,8 +768,7 @@ function makeRunReport(revision: number, candidateAttempt: number, all: readonly
       acceptance: [
         { label: evidence.structureOnly ? "Только структура" : "Проверки", value: `Пройдено: ${format(checkCount)}`, ok: true },
         { label: "Воспроизведение патча", value: "Пройдено", ok: true },
-        { label: "Предварительное ревью", value: "Одобрено", ok: true },
-        { label: "Финальное ревью", value: "Одобрено", ok: true },
+        ...reviews.map(label => ({ label, value: "Одобрено", ok: true })),
       ],
     },
   };
@@ -911,6 +919,7 @@ export async function readJournal(parent: string, detail?: ResultDetail, expecte
       const check = stage === "checks" ? Number(started.stage.slice(6)) : null;
       const docs = docsFrom(started) ?? (item.finished && docsFrom(item.finished));
       return { ...item, label: { stage, revision: started.revision, attempt, check: Number.isSafeInteger(check) ? check : null,
+        ...(stage === "plan" && (started.tier === "S" || started.tier === "M" || started.tier === "L") && { tier: started.tier }),
         ...(docs && { docs }) } };
     });
     const groups = stages.map(stage => all.filter(item => item.stage === stage));
@@ -990,8 +999,22 @@ export async function readJournal(parent: string, detail?: ResultDetail, expecte
     const candidate = all.filter(item => item.finished?.revision === revision && item.finished.candidate_attempt === pub.candidate_attempt);
     const checks = candidate.flatMap(item => item.stage === "checks" && item.finished ? [item.finished] : []);
     if (!checks.length || checks.some(check => check.status !== "ok" || check.exit_code !== 0) ||
-      !candidate.some(item => item.stage === "replay" && item.finished?.status === "ok") ||
-      !candidate.some(item => item.stage === "mini_review" && item.finished?.status === "approve")) throw malformed;
+      !candidate.some(item => item.stage === "replay" && item.finished?.status === "ok")) throw malformed;
+    const tier = pub.tier;
+    if (review.tier !== tier || pubs[0].started.tier !== tier) throw malformed;
+    if (tier === undefined) {
+      if (!candidate.some(item => item.stage === "mini_review" && item.finished?.status === "approve")) throw malformed;
+    } else {
+      const current = all.filter(item => item.started.revision === revision).reverse();
+      const plan = current.find(item => item.stage === "plan")?.finished;
+      const planReview = current.find(item => item.stage === "plan_review")?.finished;
+      const extra = candidate.slice().reverse().find(item => item.stage === "extra_review")?.finished;
+      if ((tier !== "S" && tier !== "M" && tier !== "L") || plan?.tier !== tier || plan.status !== "ok" ||
+        (tier !== "S" && (planReview?.tier !== tier || planReview.status !== "approve")) ||
+        (tier === "L" ? extra?.tier !== tier || extra.status !== "approve" : extra !== undefined) ||
+        candidate.some(item => (item.stage === "review" || item.stage === "extra_review") &&
+          (item.started.tier !== tier || item.finished?.tier !== tier || item.finished?.status === "reject"))) throw malformed;
+    }
     const revisionDir = join(out, `revision-${revision}`);
     const candidateDir = join(revisionDir, `candidate-${pub.candidate_attempt}`);
     if (!(await lstat(revisionDir)).isDirectory() || !(await lstat(candidateDir)).isDirectory()) throw malformed;
@@ -1004,7 +1027,7 @@ export async function readJournal(parent: string, detail?: ResultDetail, expecte
     // в карточке только счётчики основного запуска. Приватные файлы запросов Ask читаем при открытии полного отчёта
     if (detail === "summary") verified.overview = resultOverview(pub.candidate_attempt, evidence, patch, readPiUsage(terminal.pi_usage),
       amendmentRecords.filter(record => record.report).length);
-    if (detail === "report") verified.runReport = makeRunReport(revision, pub.candidate_attempt, all, await reportUsage(out, terminal), evidence, patch);
+    if (detail === "report") verified.runReport = makeRunReport(revision, pub.candidate_attempt, all, await reportUsage(out, terminal), evidence, patch, tier);
     if (detail === "patch") verified.verifiedPatch = patch;
     return withTiming(verified, out, rows, all, visible);
   } catch (error) {

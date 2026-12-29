@@ -110,7 +110,7 @@ func (w *workflow) writeDocsWave(pack object, d *docsPipeline, previous []object
 	if wave == 0 {
 		phase, count = "navigation", 1
 	}
-	jobs := make([]writerJob, count)
+	jobs := make([]roleJob, count)
 	for i := range jobs {
 		targets := paths
 		details := merge(d.scope(), object{"phase": phase, "writer": i + 1, "writers": count, "previous": previous})
@@ -119,7 +119,7 @@ func (w *workflow) writeDocsWave(pack object, d *docsPipeline, previous []object
 			targets = paths[i : i+1 : i+1]
 			details["wave"], ref["docs_wave"] = wave, wave
 		}
-		jobs[i] = writerJob{role: "code", pack: merge(pack, object{"documentation": details}), ref: ref, paths: targets}
+		jobs[i] = roleJob{role: "code", pack: merge(pack, object{"documentation": details}), ref: ref, paths: targets}
 	}
 
 	drafts := sourceFiles{}

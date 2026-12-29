@@ -59,68 +59,47 @@ func (w *workflow) openFolderTree() (*headTree, error) {
 	return t, ctx.Err()
 }
 
+// Поврежденный .git не дает права переключаться на чтение обычной папки.
+func folderGitRoot(dir string) (string, error) {
+	for ; ; dir = filepath.Dir(dir) {
+		info, err := os.Lstat(filepath.Join(dir, ".git"))
+		if err == nil {
+			if !info.IsDir() && !singleLink(info) {
+				return "", errSnapshotPaths
+			}
+			return dir, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if dir == filepath.Dir(dir) {
+			return "", nil
+		}
+	}
+}
+
 func (t *headTree) findFolderGit() error {
 	w := t.w
+	dir, err := folderGitRoot(w.repo)
+	if err != nil || dir == "" {
+		return err
+	}
 	env := slices.DeleteFunc(gitEnv(w.repo), func(s string) bool { return strings.HasPrefix(s, "GIT_CEILING_DIRECTORIES=") })
 	result, err := runProcess(w.ctx, gitArgs("rev-parse", "--show-toplevel", "--absolute-git-dir"), w.repo, w.config.timeout, 64<<10, nil, env, false)
 	if err != nil {
 		return err
 	}
-	// При поврежденном .git нельзя считать репозиторий обычной папкой
-	for dir := w.repo; ; dir = filepath.Dir(dir) {
-		info, err := os.Lstat(filepath.Join(dir, ".git"))
-		if err == nil {
-			top, gitDir, ok := strings.Cut(strings.TrimSuffix(string(result.stdout), "\n"), "\n")
-			if result.code != 0 || !ok || top != dir || !filepath.IsAbs(gitDir) || (!info.IsDir() && !singleLink(info)) {
-				return errors.New("invalid folder Git repository")
-			}
-			t.folder.top, t.folder.gitDir = top, gitDir
-			return nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if dir == filepath.Dir(dir) {
-			break
-		}
+	top, gitDir, ok := strings.Cut(strings.TrimSuffix(string(result.stdout), "\n"), "\n")
+	if result.code != 0 || !ok || top != dir || !filepath.IsAbs(gitDir) {
+		return errors.New("invalid folder Git repository")
 	}
-	if result.code != 128 || !bytes.HasPrefix(result.stderr, []byte("fatal: not a git repository (or any of the parent directories)")) {
-		return errors.New("cannot identify folder Git repository")
-	}
-	t.folder.top = w.repo
+	t.folder.top, t.folder.gitDir = top, gitDir
 	return nil
 }
 
 func (t *headTree) folderGit(args []string, input []byte, limit int) (processResult, error) {
 	w := t.w
 	dir := t.folder.gitDir
-	if dir == "" {
-		parents := []string{filepath.Dir(w.out)}
-		if w.out == "" {
-			parents = []string{os.TempDir(), "/tmp", "/var/tmp"}
-		}
-		for _, raw := range parents {
-			parent, err := filepath.EvalSymlinks(raw)
-			if err != nil || !filepath.IsAbs(parent) || projectpath.UnderFold(parent, w.repo) {
-				continue
-			}
-			if dir, err = os.MkdirTemp(parent, ".sdlc-git-"); err == nil {
-				break
-			}
-		}
-		if dir == "" {
-			return processResult{}, errors.New("cannot create private Git directory outside source")
-		}
-		defer os.RemoveAll(dir)
-		for _, sub := range []string{"objects", "refs"} {
-			if err := os.Mkdir(filepath.Join(dir, sub), 0700); err != nil {
-				return processResult{}, err
-			}
-		}
-		if err := os.WriteFile(filepath.Join(dir, "HEAD"), []byte("ref: refs/heads/main\n"), 0600); err != nil {
-			return processResult{}, err
-		}
-	}
 	// check-ignore не принимает --literal-pathspecs. В stdin передаем пути с префиксом "./",
 	// а для ls-files явно помечаем пользовательские пути как литералы
 	argv := []string{gitCommand, "-c", "core.fsmonitor=false", "--git-dir=" + dir, "--work-tree=" + t.folder.top}
@@ -151,9 +130,6 @@ func (t *headTree) folderPath(name string) bool {
 // С узким pathspec команда ls-files может не показать gitlink или симлинк выше по дереву.
 // Отдельно запрашиваем записи индекса для родительских путей без потомков
 func (t *headTree) checkFolderAncestors(roots []string) error {
-	if t.folder.gitDir == "" {
-		return nil
-	}
 	prefix, err := filepath.Rel(t.folder.top, t.w.repo)
 	if err != nil {
 		return err
@@ -218,6 +194,9 @@ func (t *headTree) indexFolder(roots []string) error {
 			}
 		}
 	}
+	if t.folder.gitDir == "" {
+		return t.indexPlainFolder(roots)
+	}
 	if err := t.checkFolderAncestors(roots); err != nil {
 		return err
 	}
@@ -267,6 +246,11 @@ func (t *headTree) indexFolder(roots []string) error {
 	if err != nil {
 		return err
 	}
+	return t.indexCandidates(candidates, ignored)
+}
+
+func (t *headTree) indexCandidates(candidates []string, ignored stringSet) error {
+	p := t.w.config.automatic
 	names := folderNames{}
 	defer names.close()
 	for _, name := range candidates {
@@ -505,6 +489,9 @@ func (t *headTree) checkFolderPaths() error {
 		if file != nil {
 			file.Close()
 		}
+	}
+	if t.folder.gitDir == "" {
+		return t.checkPlainPaths(paths)
 	}
 	if ignored, err := t.folderIgnored(paths); err != nil || len(ignored) != 0 {
 		return errSnapshotPaths

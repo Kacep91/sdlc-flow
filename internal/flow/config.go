@@ -18,8 +18,9 @@ import (
 )
 
 var roles = []string{"explore", "plan", "plan_review", "code", "tests", "mini_review", "review"}
+var tieredRoles = []string{"explore", "plan", "plan_review", "code", "tests", "review", "extra_review"}
 var writers = []string{"code", "tests"}
-var reviewers = []string{"plan_review", "mini_review", "review"}
+var reviewers = []string{"plan_review", "mini_review", "review", "extra_review"}
 var modelName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/@+\-]*$`)
 var drivePrefix = regexp.MustCompile(`^[A-Za-z]:`)
 
@@ -51,6 +52,7 @@ type scenario struct {
 type config struct {
 	raw                                                 object
 	roles                                               map[string]object
+	fallbacks                                           map[string]modelRoute
 	subscriptionRoutes                                  bool
 	routeMatrix                                         string
 	formatCorrection                                    string
@@ -67,6 +69,16 @@ type config struct {
 	fileLimit                                           int
 	timeout                                             time.Duration
 	inputLimit, outputLimit, planRetries, repairRetries int
+}
+
+func (c *config) tiered() bool { return c.routeMatrix == tieredMatrix }
+func (c *config) routed() bool { return c.subscriptionRoutes || c.tiered() }
+
+func (c *config) roleNames() []string {
+	if c.tiered() {
+		return tieredRoles
+	}
+	return roles
 }
 
 func (c *config) enableDocs() {
@@ -197,16 +209,6 @@ func parseConfig(value any) (*config, error) {
 	return parseProfile(value, false)
 }
 
-func independentModels(models map[string]string) error {
-	if models["plan"] == models["plan_review"] {
-		return errors.New("plan and plan_review must use different models")
-	}
-	if len(pathSet([]string{models["code"], models["tests"], models["mini_review"], models["review"]})) != 4 {
-		return errors.New("code, tests, mini_review and review must use different models")
-	}
-	return nil
-}
-
 func parseProfilePaths(raw object) ([]string, map[string][]string, error) {
 	var input []string
 	writes := map[string][]string{}
@@ -229,8 +231,31 @@ func parseProfilePaths(raw object) ([]string, map[string][]string, error) {
 	return input, writes, nil
 }
 
+func (c *config) parseRoute(value any, role string) (object, error) {
+	selection, err := fields(value, "provider model thinking", role)
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range []string{"provider", "model"} {
+		if !modelName.MatchString(str(selection[key])) {
+			return nil, fmt.Errorf("invalid %s.%s", role, key)
+		}
+	}
+	levels := []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+	if c.tiered() && selection["provider"] == claudeProvider {
+		if !slices.Contains(reviewers, role) {
+			return nil, fmt.Errorf("claude-code requires a review role: %s", role)
+		}
+		levels = levels[2:] // CLI Claude Code принимает --effort от low до max.
+	}
+	if !slices.Contains(levels, str(selection["thinking"])) {
+		return nil, fmt.Errorf("invalid %s.thinking", role)
+	}
+	return selection, nil
+}
+
 func parseProfile(value any, preparing bool) (*config, error) {
-	required, optional := "roles checks timeout limits", "scenarios question_timeout automatic bundle_limits route_policy format_correction allow_single_writer documentation"
+	required, optional := "roles checks timeout limits", "scenarios question_timeout automatic bundle_limits route_policy fallbacks format_correction allow_single_writer documentation"
 	if preparing {
 		optional += " input_paths write_paths"
 	} else {
@@ -271,42 +296,57 @@ func parseProfile(value any, preparing bool) (*config, error) {
 			}
 		}
 	}
-	rawRoles, err := fields(raw["roles"], strings.Join(roles, " "), "roles")
+	declared, _ := raw["roles"].(object)
+	if _, ok := declared["extra_review"]; ok {
+		c.routeMatrix = tieredMatrix
+	}
+	names := strings.Join(c.roleNames(), " ")
+	rawRoles, err := fields(declared, names, "roles")
 	if err != nil {
 		return nil, err
 	}
-	models := map[string]string{}
-	for _, role := range roles {
-		selection, err := fields(rawRoles[role], "provider model thinking", role)
+	for _, role := range c.roleNames() {
+		selection, err := c.parseRoute(rawRoles[role], role)
 		if err != nil {
 			return nil, err
 		}
-		for _, key := range []string{"provider", "model"} {
-			if !modelName.MatchString(str(selection[key])) {
-				return nil, fmt.Errorf("invalid %s.%s", role, key)
-			}
-		}
-		if !slices.Contains([]string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}, str(selection["thinking"])) {
-			return nil, fmt.Errorf("invalid %s.thinking", role)
-		}
-		models[role] = strings.ToLower(str(selection["model"]))
 		c.roles[role] = selection
 	}
-	if err := independentModels(models); err != nil {
-		return nil, err
-	}
-	if policy, found := raw["route_policy"]; found {
-		if err := c.enableSubscriptionRoutes(policy); err != nil {
+	if v, ok := raw["fallbacks"]; ok {
+		if !c.tiered() {
+			return nil, errors.New("fallbacks require extra_review")
+		}
+		fallbacks, err := optionalFields(v, "", names, "fallbacks")
+		if err != nil {
 			return nil, err
 		}
-	} else {
-		// Если задана route_policy, при резервировании маршрута проверяем,
-		// не используют ли конфликтующие роли одну модель под разными именами
-		for role, selection := range c.roles {
-			route := modelRoute{provider: strings.ToLower(str(selection["provider"])), model: models[role]}
-			models[role] = route.physical()
+		c.fallbacks = make(map[string]modelRoute)
+		for role, value := range fallbacks {
+			selection, err := c.parseRoute(value, role)
+			if err != nil {
+				return nil, err
+			}
+			c.fallbacks[role] = routeOf(selection)
 		}
-		if err := independentModels(models); err != nil {
+	}
+	if c.tiered() {
+		for _, role := range []string{"review", "extra_review"} {
+			for _, other := range routeConflicts[role] {
+				if selection := c.roles[other]; selection != nil && routeOf(c.roles[role]).physical() == routeOf(selection).physical() {
+					return nil, fmt.Errorf("%s and %s must use different models", role, other)
+				}
+			}
+		}
+	}
+	plan, reviewer := routeOf(c.roles["plan"]), routeOf(c.roles["plan_review"])
+	if strings.EqualFold(plan.model, reviewer.model) || plan.physical() == reviewer.physical() {
+		return nil, errors.New("plan and plan_review must use different models")
+	}
+	if policy, found := raw["route_policy"]; found {
+		if c.tiered() {
+			return nil, errors.New("subscription-v1 and subscription-v2 require mini_review")
+		}
+		if err := c.enableSubscriptionRoutes(policy); err != nil {
 			return nil, err
 		}
 	}

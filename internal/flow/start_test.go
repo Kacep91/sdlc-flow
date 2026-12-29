@@ -126,7 +126,7 @@ func TestStartPatchOnly(t *testing.T) {
 
 func TestStartWorktreeFlag(t *testing.T) {
 	base := []string{"run", "--repo=r", "--task=t", "--config=c", "--out=o"}
-	for _, flags := range [][]string{{"--worktree"}, {"--auto", "--work"}, {"--auto", "--worktree=1"}, {"--auto", "--prepared=p", "--worktree"}, {"--auto", "--unborn-fixture", "--worktree"}} {
+	for _, flags := range [][]string{{"--worktree"}, {"--committed"}, {"--auto", "--committed", "--worktree"}, {"--auto", "--work"}, {"--auto", "--worktree=1"}, {"--auto", "--prepared=p", "--worktree"}, {"--auto", "--unborn-fixture", "--worktree"}} {
 		if _, err := parseCLI(slices.Concat(base, flags)); err == nil {
 			t.Errorf("accepted %v", flags)
 		}
@@ -136,8 +136,11 @@ func TestStartWorktreeFlag(t *testing.T) {
 	if err != nil || !got.worktree || !privateCLIArgs([]string{"run", "--worktree"}) {
 		t.Fatal(got, err)
 	}
-	if got, err = parseCLI(append(base, "--auto")); err != nil || got.worktree {
-		t.Fatal("legacy auto must use HEAD", err)
+	if got, err = parseCLI(append(base, "--auto", "--committed")); err != nil || got.worktree || !got.committed {
+		t.Fatal(got, err)
+	}
+	if got, err = parseCLI(append(base, "--auto")); err != nil || got.worktree || got.committed {
+		t.Fatal("automatic source must be detected", err)
 	}
 	usage, _, _ := strings.Cut(runUsage, "\n")
 	if !strings.HasPrefix(usage, "usage: sdlc run ") || !strings.Contains(usage, "--worktree]") || !strings.Contains(help, "--worktree") {

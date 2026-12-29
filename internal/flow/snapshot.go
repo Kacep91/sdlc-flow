@@ -387,19 +387,17 @@ func (t *headTree) lookupInput(path string) (treeEntry, error) {
 	return entry, err
 }
 
-func (t *headTree) prefetchBlobs() error {
-	c := t.w.config
-	remaining := c.inputLimit
+func (t *headTree) prefetchBlobs(paths []string, remaining, perFile int) error {
 	uses := map[string]int{}
 	var batch []discoveryEntry
 	var input strings.Builder
-	for _, path := range c.inputPaths {
+	for _, path := range paths {
 		entry, err := t.lookupInput(path)
 		if err != nil {
 			return err
 		}
 		if file, ok := t.blobs[entry.oid]; ok {
-			if len(file.data) > min(remaining, c.outputLimit) {
+			if len(file.data) > min(remaining, perFile) {
 				return errSnapshotLimit
 			}
 			remaining -= len(file.data)
@@ -420,7 +418,7 @@ func (t *headTree) prefetchBlobs() error {
 		return errSnapshotLimit
 	}
 	overhead := len(batch) * 128
-	result, err := runProcess(t.w.ctx, gitArgs("cat-file", "--batch-check"), t.w.repo, c.timeout, overhead,
+	result, err := runProcess(t.w.ctx, gitArgs("cat-file", "--batch-check"), t.w.repo, t.w.config.timeout, overhead,
 		[]byte(input.String()), gitEnv(t.w.repo), false)
 	if err != nil {
 		return err
@@ -438,7 +436,7 @@ func (t *headTree) prefetchBlobs() error {
 			return errors.New("invalid Git blob header")
 		}
 		count := uses[entry.oid]
-		if size > min(c.outputLimit, remaining/count, math.MaxInt-overhead-total) {
+		if size > min(perFile, remaining/count, math.MaxInt-overhead-total) {
 			return errSnapshotLimit
 		}
 		remaining -= size * count
@@ -466,7 +464,7 @@ func (t *headTree) snapshot() (sourceFiles, error) {
 			return nil, err
 		}
 	} else if len(c.inputPaths) > 1 {
-		if err := t.prefetchBlobs(); err != nil {
+		if err := t.prefetchBlobs(c.inputPaths, c.inputLimit, c.outputLimit); err != nil {
 			return nil, err
 		}
 	}

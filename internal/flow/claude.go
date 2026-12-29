@@ -12,7 +12,14 @@ import (
 
 // CLI проверяет типы полей, но поддерживает не все ключевые слова JSON Schema.
 // Поэтому набор полей и значения для каждого статуса проверяем в validateResponse
-const claudeReviewSchema = `{"type":"object","properties":{"status":{"enum":["approve","reject","question"]},"reason":{"type":"string"},"question":{"type":"string"},"choices":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"label":{"type":"string"}},"required":["id","label"],"additionalProperties":false}}},"required":["status"],"additionalProperties":false}`
+func claudeReviewSchema(allowRepair bool) string {
+	paths := ""
+	if allowRepair {
+		paths = `"repair_paths":{"type":"array","items":{"type":"string"}},`
+	}
+	return `{"type":"object","properties":{"status":{"enum":["approve","reject","question"]},"reason":{"type":"string"},` + paths +
+		`"question":{"type":"string"},"choices":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"label":{"type":"string"}},"required":["id","label"],"additionalProperties":false}}},"required":["status"],"additionalProperties":false}`
+}
 
 const structuredOutput = "StructuredOutput"
 
@@ -44,21 +51,52 @@ func claudeSubscription(result processResult, err error) bool {
 		slices.Contains([]string{"pro", "max", "ultra", "team", "enterprise"}, str(auth["subscriptionType"]))
 }
 
-func (w *workflow) callClaude(ctx context.Context, inv invocation) (processResult, any, error) {
+func (w *workflow) claudeCLI(ctx context.Context, dir string, env []string) (binary, issue string) {
 	binary, err := exec.LookPath("claude")
 	if err != nil {
-		return processResult{}, nil, piFailure{code: "claude_process"}
+		return "", "claude_process"
 	}
+	auth, err := runProcess(ctx, slices.Concat([]string{binary}, claudeIsolationFlags, []string{"auth", "status", "--json"}), dir,
+		min(w.config.timeout, 10*time.Second), 16<<10, nil, env, false)
+	if !claudeSubscription(auth, err) {
+		return "", "claude_subscription_required"
+	}
+	return binary, ""
+}
+
+// Проверяем только основные маршруты нужного уровня. Перед самим вызовом
+// проверяем подписку снова, так как за время работы авторов вход мог измениться.
+func (w *workflow) preflightClaude(tier string) error {
+	roles := w.config.roles
+	if roles["review"]["provider"] != claudeProvider &&
+		(tier == "S" || roles["plan_review"]["provider"] != claudeProvider) &&
+		(tier != "L" || roles["extra_review"]["provider"] != claudeProvider) {
+		return nil
+	}
+	until, err := w.routeState.cooldown(w.ctx, claudeProvider, time.Time{})
+	if err != nil || time.Now().Before(until) {
+		return err
+	}
+	_, issue := w.claudeCLI(w.ctx, w.piDir, claudeEnv())
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
+	if issue != "" {
+		return w.stopFor(issue, stageFailure(issue, ""))
+	}
+	return nil
+}
+
+func (w *workflow) callClaude(ctx context.Context, role string, inv invocation) (processResult, any, error) {
 	dir, err := os.MkdirTemp("", "flow-claude-")
 	if err != nil {
 		return processResult{}, nil, piFailure{code: "claude_process"}
 	}
 	defer os.RemoveAll(dir)
 	env := claudeEnv()
-	auth, err := runProcess(ctx, slices.Concat([]string{binary}, claudeIsolationFlags, []string{"auth", "status", "--json"}), dir,
-		min(w.config.timeout, 10*time.Second), 16<<10, nil, env, false)
-	if !claudeSubscription(auth, err) {
-		return processResult{}, nil, piFailure{code: "claude_subscription_required"}
+	binary, issue := w.claudeCLI(ctx, dir, env)
+	if issue != "" {
+		return processResult{}, nil, piFailure{code: issue}
 	}
 	argv := slices.Concat([]string{binary}, claudeIsolationFlags, []string{
 		"--print", "--tools", "", "--allowedTools", structuredOutput,
@@ -66,7 +104,7 @@ func (w *workflow) callClaude(ctx context.Context, inv invocation) (processResul
 		"--no-chrome", "--no-session-persistence", "--permission-mode", "dontAsk", "--permission-prompts", "none",
 		"--model", str(inv.selection["model"]), "--effort", str(inv.selection["thinking"]), "--max-turns", "1",
 		"--output-format", "stream-json", "--verbose", "--include-partial-messages",
-		"--json-schema", claudeReviewSchema, "--system-prompt", inv.system + " " + inv.guidance,
+		"--json-schema", claudeReviewSchema(w.config.tiered() && patchReviewer(role)), "--system-prompt", inv.system + " " + inv.guidance,
 	})
 	payload := inv.payload
 	limit := w.config.outputLimit
@@ -143,6 +181,9 @@ func claudeResponse(output []byte, exitCode int, inv invocation) (any, error) {
 		if str(event["type"]) == "system" && str(event["subtype"]) == "init" {
 			tools, toolsOK := stringList(event["tools"])
 			mcp, mcpOK := event["mcp_servers"].([]any)
+			if level, present := event["effort"]; present && level != inv.selection["thinking"] {
+				return nil, failure
+			}
 			if session != "" || !hasText(event["session_id"]) || event["model"] != model || event["apiKeySource"] != "none" || event["fast_mode_state"] == "on" ||
 				!toolsOK || (len(tools) != 0 && !slices.Equal(tools, []string{structuredOutput})) || !mcpOK || len(mcp) != 0 {
 				return nil, failure
@@ -246,7 +287,7 @@ func claudeResponse(output []byte, exitCode int, inv invocation) (any, error) {
 		}
 	}
 	if terminal["subtype"] == "error_max_structured_output_retries" && !rejected && !assistantError {
-		return nil, piFailure{code: piAssistantResponse}
+		return nil, piFailure{code: piAssistantResponse, hint: "Return one JSON object matching the supplied schema."}
 	}
 	if exitCode != 0 || terminal["subtype"] != "success" || terminal["is_error"] != false || rejected || assistantError || !assistant ||
 		(terminalReason != "" && terminalReason != "completed") || terminal["api_error_status"] != nil || terminal["deferred_tool_use"] != nil ||
@@ -255,7 +296,7 @@ func claudeResponse(output []byte, exitCode int, inv invocation) (any, error) {
 	}
 	answer, ok := terminal["structured_output"].(object)
 	if !ok {
-		return nil, piFailure{code: piAssistantResponse}
+		return nil, piFailure{code: piAssistantResponse, hint: "Return one JSON object matching the supplied schema."}
 	}
 	return answer, nil
 }

@@ -24,18 +24,22 @@ func merge(values ...object) object {
 	return result
 }
 
+type invalidFields struct{ label, expected string }
+
+func (e invalidFields) Error() string { return "invalid fields: " + e.label }
+
 func fields(v any, names, label string) (object, error) {
 	obj, ok := v.(object)
 	keys := strings.Fields(names)
-	if ok && len(obj) == len(keys) {
-		for _, key := range keys {
-			if _, found := obj[key]; !found {
-				return nil, fmt.Errorf("invalid fields: %s", label)
-			}
-		}
-		return obj, nil
+	if !ok || len(obj) != len(keys) {
+		return nil, invalidFields{label, names}
 	}
-	return nil, fmt.Errorf("invalid fields: %s", label)
+	for _, key := range keys {
+		if _, found := obj[key]; !found {
+			return nil, invalidFields{label, names}
+		}
+	}
+	return obj, nil
 }
 
 func str(v any) string { s, _ := v.(string); return s }

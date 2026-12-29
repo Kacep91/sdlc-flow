@@ -31,6 +31,7 @@ import (
 	"unsafe"
 )
 
+const caseSensitiveVolume = C._PC_CASE_SENSITIVE
 const dirFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
 
 func openAt(dir *os.File, name string, flags int, mode uint32) (*os.File, error) {

@@ -13,7 +13,7 @@ from tests.test_flow_quality import STRUCTURE
 TASK = "По slug.py напиши пример вызова slugify в docs/slug.md и добавь ссылку на него в README.md."
 README = "# slugify\n\n[Пример вызова](docs/slug.md)\n"
 PAGE = '# Пример вызова\n\n`slugify("  Hello   World  ")` вернет `"hello-world"`.\n'
-ROLES = ["explore", "plan", "plan_review", "code", "code", "mini_review", "review"]
+ROLES = ["explore", "plan", "plan_review", "code", "code", "review"]
 
 
 def page(path, text):
@@ -48,8 +48,8 @@ class FlowDocsTest(unittest.TestCase):
             published = (out / "result.patch").read_text()
             self.assertIn(README.splitlines()[-1], published)
             self.assertIn(PAGE.splitlines()[-1], published)
-            for review in calls[-2:]:
-                self.assertEqual(review["package"]["patch"], published)
+            self.assertEqual(calls[-1]["role"], "review")
+            self.assertEqual(calls[-1]["package"]["patch"], published)
         return calls
 
     def test_plain_folder_applies_only_the_reviewed_pages_based_on_source(self):
@@ -148,7 +148,7 @@ class FlowDocsTest(unittest.TestCase):
         old = self.tmp / "old"
         decision = resume.FlowResumeTest.answer(self, old, "Пример вызова")
         calls = self.launch("new", *flags, "--retry-from", old, ci=True)
-        self.assertEqual([c["role"] for c in calls], ["code", "mini_review", "review"])
+        self.assertEqual([c["role"] for c in calls], ["code", "review"])
         self.assert_readme_repair("new", calls[0], fixed=True)
         resume.FlowResumeTest.assert_decisions(self, calls, decision)
 
@@ -182,7 +182,7 @@ class FlowDocsTest(unittest.TestCase):
             result = self.repo.run("auto", task=self.task, config=config, extra=["--auto", "--docs"])
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = [c["request"] for c in self.repo.calls()]
-        self.assertEqual([c["role"] for c in calls], ROLES)
+        self.assertEqual([c["role"] for c in calls], [*ROLES[:-1], "mini_review", "review"])
         checks = calls[-1]["package"]["checks"]
         self.assertIn((["sdlc", "docs"], 0), [(c["argv"], c["exit_code"]) for c in checks])
         self.assertIn(README.splitlines()[-1], (self.repo.root / "auto/result.patch").read_text())

@@ -10,7 +10,7 @@ import type { Attempt, RunReportData } from "./journal.js";
 const sentinelText = "Flow SDK privacy sentinel";
 const labels = {
   explore: "Поиск файлов", plan: "План", plan_review: "Ревью плана", code: "Код", tests: "Написание тестов",
-  checks: "Запуск проверок", replay: "Воспроизведение патча", mini_review: "Мини-ревью", review: "Приёмка",
+  checks: "Запуск проверок", replay: "Воспроизведение патча", mini_review: "Мини-ревью", review: "Приёмка", extra_review: "Дополнительное ревью",
   publish: "Публикация патча", apply: "Применение изменений", amend_analysis: "Анализ уточнения",
 };
 const stageKeys = Object.keys(labels) as Array<keyof typeof labels>;
@@ -45,7 +45,7 @@ const stageMarks = {
 };
 const protocolLabels = {
   json: "формат события", sequence: "порядок событий", retry: "недопустимый повтор",
-  identity: "идентификатор события", termination: "завершение потока", length: "достигнут лимит длины ответа",
+  identity: "идентификатор модели", thinking: "уровень рассуждений модели", termination: "завершение потока", length: "достигнут лимит длины ответа",
 };
 const receiptLabels = {
   pending: "Ожидаем квитанцию", queued: "Уточнение принято в очередь", duplicate: "Это уточнение уже отправлено",
@@ -85,6 +85,12 @@ const amendLabels = {
 };
 type StopReason = NonNullable<NonNullable<View["analytics"]>["stopReason"]>;
 const stopLabels: Record<StopReason, [reason: string, next: string]> = {
+  subscription_routes_unavailable: ["Нет доступной модели для роли", "Проверьте лимиты подписок и резервные модели в профиле"],
+  claude_process: ["Не удалось получить ответ Claude Code", "Проверьте доступность claude и модели из профиля"],
+  claude_subscription_required: ["Для ревью нужна подписка Claude", "Войдите в Claude Code по подписке"],
+  claude_event_protocol: ["Claude Code не подтвердил условия запуска", "Проверьте модель и версию Claude Code"],
+  claude_image_attestation: ["Claude Code не подтвердил получение вложений", "Проверьте версию Claude Code и изображения"],
+  claude_usage_credits_enabled: ["Claude Code перешёл на платное использование", "Проверьте лимиты подписки"],
   pi_process: ["Из-за технического сбоя не удалось назначить исполнителя для исправления проверки", "Проверьте, доступен ли Pi"],
   pi_event_protocol: ["Сбой протокола Pi", "Откройте диагностику запуска и проверьте версию Pi"],
   pi_assistant_response: ["Pi не вернул полный ответ", "Проверьте, доступна ли модель"],
@@ -98,9 +104,10 @@ const stopLabels: Record<StopReason, [reason: string, next: string]> = {
   review_reject: ["Изменения не прошли приёмку", "Уточните требования и ожидаемый результат"],
   plan_retry_limit: ["Flow исчерпал все попытки согласовать план", "Сузьте задачу и укажите основные файлы"],
   repair_limit: ["Flow исчерпал все попытки исправить ошибку", "Проверьте историю этапов и уточните требования"],
+  repair_unchanged: ["Автор вернул файлы без изменений", "Проверьте причину отказа в истории этапов"],
   repair_unresolved: ["Проверка не прошла. Не удалось определить, кто должен исправить ошибку", "Уточните, что можно менять в коде и тестах"],
   repair_private_context: ["Советнику по RED недоступны приватные вопросы, ответы и уточнения", "Добавьте условия в задачу и повторите запуск без открытого вопроса"],
-  repair_reviewer_missing: ["Для исправления после RED нужен ревьюер Astra", "Назначьте openai-codex/gpt-6.3-astra на роль mini_review или review и запустите задачу заново"],
+  repair_reviewer_missing: ["Для исправления после RED нужен ревьюер Astra", "Назначьте openai-codex/gpt-6.3-astra с уровнем medium на роль review. В старом профиле подойдёт mini_review или review. Запустите задачу заново"],
   discovery_scope: ["Не удалось выбрать файлы в пределах проекта", "Укажите основные файлы и границы задачи"],
   docs_plan: ["План документации не прошел проверку", "Проверьте число волн. Укажите каждую страницу в плане один раз"],
   docs_incomplete: ["Авторы вернули не все страницы документации", "Сверьте список страниц с планом и повторите запуск"],
@@ -577,7 +584,8 @@ function RunNotice({ view, showPhase }: { view: View; showPhase?: boolean }) {
   </div>;
 }
 
-function attemptTitle({ docs, stage, check }: Pick<Attempt, "docs" | "stage" | "check">) {
+function attemptTitle({ docs, stage, check, tier }: Pick<Attempt, "docs" | "stage" | "check" | "tier">) {
+  if (stage === "plan" && tier) return labels[stage] + " · " + tier;
   if (!docs) return labels[stage] + (check == null ? "" : ` №${check}`);
   return docs.phase === "navigation" ? "Документация · сборка навигации" :
     `Документация · волна ${docs.wave}/${docs.waves} · автор ${docs.writer}/${docs.writers}`;
@@ -698,7 +706,7 @@ function FlowProgress({ view, receivedAt, store, composer }: {
 const stageGroups = [
   { name: "Поиск", stages: ["explore"] }, { name: "План", stages: ["plan", "plan_review"] },
   { name: "Разработка", stages: ["code", "tests"] }, { name: "Проверки", stages: ["checks", "replay"] },
-  { name: "Приёмка", stages: ["mini_review", "review", "publish"] },
+  { name: "Приёмка", stages: ["mini_review", "review", "extra_review", "publish"] },
   { name: "Применение", stages: ["apply"] },
   { name: "Анализ уточнения", stages: ["amend_analysis"] },
 ] as const satisfies readonly { name: string; stages: readonly (keyof typeof labels)[] }[];
@@ -722,7 +730,7 @@ function StageGroups({ view }: { view: View }) {
       const [marker, tone] = stageMarks[group?.state ?? "waiting"];
       const development = name === "Разработка";
       const authors = development && group && (docs || view.phase === "stopped" ||
-        steps.some(step => ["checks", "replay", "mini_review", "review", "publish", "apply"].includes(step.stage)))
+        steps.some(step => ["checks", "replay", "mini_review", "review", "extra_review", "publish", "apply"].includes(step.stage)))
         ? entries.filter(entry => entry.state !== "waiting") : entries;
       return <li key={name} aria-current={current.length ? "step" : undefined}
         className={`min-w-0 rounded-md px-1.5 py-1 ${current.length ? "bg-muted font-semibold" : group ? "font-medium" : muted}`}>
@@ -2010,7 +2018,7 @@ function FlowForm({ binding, composer }: { binding: Binding; composer: Composer 
         <p id={writeHint} role="status">{onlyPatch
           ? <>Flow сохранит <code>result.patch</code> <strong>без изменения файлов проекта</strong>.</>
           : <><strong>После приёмки Flow изменит файлы проекта</strong> и сохранит <code>result.patch</code>.</>}</p>
-        <p className={muted}>{inspection.workingTree ? "Flow использует файлы из текущей папки, включая незакоммиченные изменения. Репозиторий необязателен, но программа git нужна всегда"
+        <p className={muted}>{inspection.workingTree ? "Flow использует файлы из текущей папки, включая незакоммиченные изменения. Для обычной папки Git не нужен"
           : "Flow использует снимок Git HEAD без незакоммиченных изменений"}</p>
       </details>}
       {checkingLaunch && <p role="status">Проверяем настройки запуска…</p>}

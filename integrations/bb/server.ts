@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomInt, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access, lstat, mkdir, realpath, stat, unlink, writeFile } from "node:fs/promises";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { defineRpcContract, experimental_BbHttpError, type BbPluginApi, type PluginRpcHandlers, type StandardSchemaV1 } from "@get-bb/plugin-sdk";
 import { amendmentStates, assertPrivateDirectory, docsLabel, emptyProjection, isMissing, outcomes, patchLimit, protocolKinds, reasonCodes, readBounded, readJournal, record, reportPath, revisionNumber, stages, structuralId, unsigned, type AmendmentRecord, type Analytics, type Journal, type JournalProgress, type Projection, type ResultCounters, type ResultDetail, type ResultOverview, type RunReportData, type Screenshot } from "./journal.js";
@@ -39,7 +39,7 @@ export type View = Projection & {
   liveElapsedMs: number | null; report: (ResultCounters & { overview?: ResultOverview }) | null;
   blocked?: AutoIssue; runId: string; phase: typeof phases[number]; issue: typeof issues[number] | null; receipt: Receipt | null; receiptRequestId: string | null; polling: boolean; questionId: string | null; exitCode: 0 | 2 | 3 | null };
 type Target = { threadId: string; environmentId: string; hostId: string; cwd: string; projectId: string | null };
-type Checkout = Target & { repo: string };
+type Checkout = Target & { repo: string; plainFolder?: true };
 type Run = Checkout & { id: string; terminalId: string; cli: string; fingerprint: string; preparationId: string | null; diagnostic: 0 | 1 | null };
 type PreparationRow = Checkout & { id: string; cli: string; profile: string; ready: number; automatic: number; hasBundle: number; patchOnly: number };
 type RunRow = Run & { exitCode: 0 | 2 | 3 | null; progress: JournalProgress };
@@ -231,7 +231,9 @@ function analytics(value: unknown): value is Analytics | null {
 }
 function attemptLabel(value: Record<string, unknown>, fields: string): boolean {
   const hasDocs = Object.hasOwn(value, "docs");
-  if (!shape(value, "stage revision attempt check " + fields + (hasDocs ? " docs" : ""))) return false;
+  const hasTier = Object.hasOwn(value, "tier");
+  if (!shape(value, "stage revision attempt check " + fields + (hasDocs ? " docs" : "") + (hasTier ? " tier" : ""))) return false;
+  if (hasTier && (value.stage !== "plan" || !oneOf(["S", "M", "L"], value.tier))) return false;
   if (hasDocs && (value.stage !== "code" || !docsLabel(value.docs) || (value.docs.pending && value.state !== "question"))) return false;
   return oneOf(stages, value.stage) && revisionNumber(value.revision) &&
     milliseconds(value.attempt) && value.attempt >= 1 && value.attempt <= 4096 &&
@@ -404,8 +406,8 @@ export default function plugin(bb: BbPluginApi) {
     amendmentsVerified: { type: "boolean", label: "Проверена приватность уточнений BB на этом хосте", default: false },
   });
   type Settings = Awaited<ReturnType<typeof settings.get>>;
-  function launchOptions(options: Settings) {
-    return { ...(options.workingTree === true ? { workingTree: true as const } : {}),
+  function launchOptions(options: Settings, target?: Checkout) {
+    return { ...(options.workingTree === true || target?.plainFolder ? { workingTree: true as const } : {}),
       ...(options.patchOnly === true ? { patchOnly: true as const } : {}) };
   }
   const db = bb.storage.database();
@@ -515,6 +517,19 @@ export default function plugin(bb: BbPluginApi) {
     }
     const { repos, truncated } = await bb.sdk.environments.experimental_repos({ environmentId: target.environmentId });
     if (truncated) refuse("repo_scan");
+    if (!repos.length) {
+      // Не переключаем подпапку репозитория или повреждённый .git в режим обычной папки.
+      for (let dir = target.cwd; ; dir = dirname(dir)) {
+        const marker = await lstat(join(dir, ".git")).catch(error => {
+          if (!isMissing(error)) refuse("repo_match");
+          return null;
+        });
+        if (marker) refuse("repo_match");
+        if (dir === dirname(dir)) break;
+      }
+      if (!(await stat(target.cwd)).isDirectory()) refuse("repo_match");
+      return { ...target, repo: target.cwd, plainFolder: true };
+    }
     const matches = (await Promise.all(repos.map(({ rootPath }: { rootPath: string }) => isAbsolute(rootPath) ? realpath(rootPath) : null)))
       .filter((root: string | null): root is string => root !== null && root === target.cwd);
     if (matches.length !== 1) refuse("repo_match");
@@ -572,7 +587,7 @@ export default function plugin(bb: BbPluginApi) {
       ["amend", ["file"]],
       ...(automatic ? [] : [["prepare", ["repo", "task", "config", "prepared", "selection"]] as [string, string[]]]),
       ["run", ["quiet", "patch-only", ...(automatic ? ["auto", "bundle"] : ["prepared"]),
-        ...(automatic?.workingTree ? ["worktree"] : []), ...(automatic?.docs ? ["docs"] : []),
+        ...(automatic ? [automatic.workingTree ? "worktree" : "committed"] : []), ...(automatic?.docs ? ["docs"] : []),
         ...(operation === "interactive" ? ["interactive"] : [])]],
       ...(operation === "interactive" ? [["answer", ["out", "id", "file"]] as [string, string[]]] : []),
     ];
@@ -819,7 +834,7 @@ export default function plugin(bb: BbPluginApi) {
       if (cli !== await resolveBinary(latest.binary) || cliVersion !== await fileVersion(cli)) refuse("binary");
       if (profile !== await resolveProfile(latest.profile, cli, target.repo)) refuse("profile");
       const fresh = await resolveCheckout(target.threadId, latest);
-      if (!sameTarget(target, fresh) || fresh.repo !== target.repo) refuse("binding");
+      if (!sameTarget(target, fresh) || fresh.repo !== target.repo || fresh.plainFolder !== target.plainFolder) refuse("binding");
       const current = verify ? await verify(undefined, options.questionsVerified === true) : await settings.get();
       checkSettings(options, current);
       if (cliVersion !== await fileVersion(cli)) refuse("binary");
@@ -832,6 +847,7 @@ export default function plugin(bb: BbPluginApi) {
     const options = await settings.get();
     if (options.workingTree === true) refuse("preparation");
     const target = await resolveCheckout(input.threadId, options);
+    if (target.plainFolder) refuse("preparation");
     const current = perThread.get(input.threadId);
     if (current && !canReplace(await inspectForAction(current, target))) refuse("run_busy");
     const cli = await resolveBinary(options.binary);
@@ -884,12 +900,13 @@ export default function plugin(bb: BbPluginApi) {
     const options = await settings.get();
     const automatic = "attachments" in input;
     const docs = automatic && input.docs === true;
-    const workingTree = options.workingTree === true;
+    const target = await resolveCheckout(input.threadId, options);
+    const workingTree = options.workingTree === true || target.plainFolder === true;
     const configuredPatchOnly = options.patchOnly === true;
     const patchOnly = configuredPatchOnly || input.patchOnce === true;
     if (!automatic && workingTree) refuse("preparation");
-    if ((input.patchOnly === true) !== configuredPatchOnly || (automatic && (input.workingTree === true) !== workingTree)) refuse("binding");
-    const target = await resolveCheckout(input.threadId, options);
+    const requestedFolder = automatic && (input.workingTree === true || (verify !== undefined && target.plainFolder === true));
+    if ((input.patchOnly === true) !== configuredPatchOnly || (automatic && requestedFolder !== workingTree)) refuse("binding");
     if (automatic && input.projectId !== target.projectId) refuse("binding");
     const preparationId = automatic ? null : input.preparationId;
     const diagnostic = automatic && input.diagnostic === true ? 1 : 0;
@@ -922,7 +939,8 @@ export default function plugin(bb: BbPluginApi) {
     await requirePrivateCli(cli, interactive ? "interactive" : "prepared", automatic ? { workingTree, docs } : undefined);
     const bundle = automatic && input.attachments.length ? await draftBundle(input, "") : undefined;
     const runs = await privateSubdirectory(storage, "runs");
-    const run: Run = { ...target, id: input.requestId, terminalId: terminalId(), cli, preparationId, diagnostic, fingerprint };
+    const { plainFolder: _, ...checkout } = target;
+    const run: Run = { ...checkout, id: input.requestId, terminalId: terminalId(), cli, preparationId, diagnostic, fingerprint };
     if (!reserveRun(run, previous?.id)) refuse("preparation");
     launching.add(run.terminalId);
     let dispatched = false;
@@ -941,7 +959,7 @@ export default function plugin(bb: BbPluginApi) {
       const args = [cli, "run", "--quiet", `--repo=${run.repo}`, `--task=${join(dir, "task.txt")}`,
         `--config=${profile}`, automatic ? "--auto" : `--prepared=${join(dir, "prepared.json")}`, `--out=${join(parent, "out")}`];
       if (docs) args.push("--docs");
-      if (workingTree) args.push("--worktree");
+      if (automatic) args.push(workingTree ? "--worktree" : "--committed");
       if (patchOnly) args.push("--patch-only");
       if (interactive) args.push("--interactive");
       if (bundle) args.push(`--bundle=${join(dir, "bundle.json")}`);
@@ -1037,7 +1055,7 @@ export default function plugin(bb: BbPluginApi) {
       const target = await resolveCheckout(threadId, options);
       const run = perThread.get(threadId);
       const view = run ? await inspectRun(run, target, undefined, "summary") : null;
-      return { environmentId: target.environmentId, repo: target.repo, sentinelOnly: !options.amendmentsVerified, view, ...launchOptions(options) };
+      return { environmentId: target.environmentId, repo: target.repo, sentinelOnly: !options.amendmentsVerified, view, ...launchOptions(options, target) };
     }),
     prepare: input => preflight(() => prepareRun(input)),
     start: input => preflight(() => startRun(input)),

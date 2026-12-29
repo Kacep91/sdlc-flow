@@ -118,6 +118,7 @@ func checkStructure(ctx context.Context, candidate string) (processResult, error
 		count++
 		if issue := structureIssue(path, data); issue != "" {
 			result.code = 1
+			result.failedPath = path
 			result.stderr = fmt.Appendf(nil, "structure: %.120q: %s\n", path, issue)
 			return filepath.SkipAll
 		}

@@ -105,7 +105,7 @@ if raw is None and answer.get("_stop_reason", "stop") == "stop":
 # An error answer carries no material unless the scenario explicitly adds it.
 content = [{"type": "text", "text": raw}] if raw else []
 message = {
-    "role": "assistant", "provider": provider, "model": model,
+    "role": "assistant", "provider": provider, "model": model, "thinkingLevel": thinking,
     "content": content, "stopReason": answer.get("_stop_reason", "stop"), "timestamp": 0,
 }
 if "_wrong_model" in answer:
@@ -152,7 +152,9 @@ model = argv[argv.index("--model") + 1]
 payload = json.loads(sys.stdin.read())
 role = payload.get("role")
 with open(os.path.join(log, "calls.jsonl"), "a", encoding="utf-8") as calls:
+    schema = json.loads(argv[argv.index("--json-schema") + 1])
     calls.write(json.dumps({"role": role, "provider": "claude-code", "model": model,
+                            "repair_schema": "repair_paths" in schema["properties"],
                             "thinking": argv[argv.index("--effort") + 1], "request": payload}) + "\n")
 scenario = json.loads(open(os.path.join(log, "scenario.json"), encoding="utf-8").read())
 answer = scenario.get(role, {"status": "approve", "reason": "fixture approval"})
@@ -161,8 +163,11 @@ if isinstance(answer, list):
     used = int(open(counter).read()) if os.path.exists(counter) else 0
     open(counter, "w").write(str(used + 1))
     answer = answer[min(used, len(answer) - 1)]
+if answer.get("_touch"):
+    open(os.path.join(log, answer["_touch"]), "w").write("ready")
 session = "fixture-claude-session"
 init = {"type": "system", "subtype": "init", "session_id": session, "model": model,
+        "effort": answer.get("_effort", argv[argv.index("--effort") + 1]),
         "apiKeySource": "none", "tools": [], "mcp_servers": []}
 def rate(status, overage, using_overage=None):
     """The installed CLI's rate_limit_info fields, as the trusted runner reads them."""
@@ -469,6 +474,9 @@ class SubscriptionRoutesTest(unittest.TestCase):
         repo = self.fixture()
         result = self.run_flow(repo, config=v2_config())
         self.assertEqual(result.returncode, 0, result.stderr)
+        for call in repo.calls():
+            if call["provider"] == "claude-code":
+                self.assertFalse(call["repair_schema"], call["role"])
         # code и tests идут параллельно. У каждой роли должен быть один вызов, порядок не важен
         self.assertEqual({role: (provider, model, thinking) for role, provider, model, thinking in repo.routes()}, {
             "explore": ("command-code", "meta/muse-ember-1.1", "low"),
@@ -600,6 +608,9 @@ class SubscriptionRoutesTest(unittest.TestCase):
         repo = self.fixture()
         result = self.run_flow(repo)
         self.assertEqual(result.returncode, 0, result.stderr)
+        for call in repo.calls():
+            if call["provider"] == "claude-code":
+                self.assertFalse(call["repair_schema"], call["role"])
         self.assertEqual({role: (provider, model, thinking) for role, provider, model, thinking in repo.routes()}, {
             "explore": ("opencode-go", "deepseek-v4.1-flash", "low"),
             "plan": ("openai-codex", "gpt-6.3-astra", "medium"),

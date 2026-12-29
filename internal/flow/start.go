@@ -333,7 +333,7 @@ func startCLI(ctx context.Context, args []string) int {
 	if out == "" {
 		out = filepath.Join(dir, "out")
 	}
-	run := cliArgs{command: "run", auto: true, worktree: !opts.committed, interactive: ui.interactive,
+	run := cliArgs{command: "run", auto: true, worktree: !opts.committed, committed: opts.committed, interactive: ui.interactive,
 		repoInfo: repoInfo, patchOnly: opts.patchOnly, quiet: opts.quiet, docs: opts.docs, deferred: opts.deferredRun(task, data),
 		terminal: ui, runBase: time.Now(), values: map[string]string{
 			"repo": repo, "out": out, "task": filepath.Join(dir, "task.txt"), "config": filepath.Join(dir, "config.json"),

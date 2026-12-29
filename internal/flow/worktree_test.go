@@ -16,8 +16,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"sdlc-flow/internal/projectpath"
 )
 
 func folderWorkflow(t *testing.T) *workflow {
@@ -76,16 +74,9 @@ func TestFolderDryRunAndEmpty(t *testing.T) {
 	t.Setenv("TMPDIR", alias)
 	start := startProcess
 	defer func() { startProcess = start }()
-	var temporary []string
 	startProcess = func(cmd *exec.Cmd) error {
-		for _, arg := range cmd.Args {
-			if dir, ok := strings.CutPrefix(arg, "--git-dir="); ok {
-				real, err := filepath.EvalSymlinks(dir)
-				if err != nil || projectpath.Under(real, w.repo) {
-					t.Fatalf("unsafe temporary path %q: %v", dir, err)
-				}
-				temporary = append(temporary, dir)
-			}
+		if cmd.Path == gitCommand {
+			t.Fatal("git launched for a plain folder")
 		}
 		return start(cmd)
 	}
@@ -96,14 +87,6 @@ func TestFolderDryRunAndEmpty(t *testing.T) {
 	receipt, files, err := prepareReceipt(tree, pathSelection{scenario: "default", code: []string{"docs/Пример задачи.md"}})
 	if err != nil || receipt["issue"] != "" || len(files) != 0 {
 		t.Fatalf("empty folder: %v %v", receipt, err)
-	}
-	if len(temporary) == 0 {
-		t.Fatal("no private Git directory")
-	}
-	for _, dir := range temporary {
-		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
-			t.Fatal("temporary Git directory left behind")
-		}
 	}
 	entries, err := os.ReadDir(w.repo)
 	if err != nil || len(entries) != 0 {
@@ -356,11 +339,11 @@ func TestFolderSingleWriter(t *testing.T) {
 		}
 	}
 	answer := object{"status": "ok", "findings": []any{"docs"}, "read": []any{}, "code": []any{"README.md"}, "tests": []any{}}
-	if _, _, err := parseDiscovery(answer, false); err != nil {
+	if _, _, err := parseDiscovery(answer); err != nil {
 		t.Fatal(err)
 	}
 	answer["code"] = []any{}
-	if _, _, err := parseDiscovery(answer, true); err == nil {
+	if _, _, err := parseDiscovery(answer); err == nil {
 		t.Fatal("empty write lists accepted")
 	}
 }

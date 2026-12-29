@@ -16,15 +16,15 @@
 ./sdlc ./shop --config ./профили/shop.json --dry-run
 ```
 
-`--dry-run` покажет число доступных путей, модели по ролям и количество проверок или пометку "Только структура". Модели и проверки при этом не запускаются. Совместимость внешних команд можно проверить отдельно через [`prepare`](#интеграции).
+`--dry-run` покажет число доступных путей, модели по ролям и количество проверок или пометку "Только структура". Flow не вызывает модели и не запускает проверки. Совместимость внешних команд можно проверить отдельно через [`prepare`](#интеграции).
 
 [Применение изменений](#применение-изменений) · [Только документация](#только-документация) · [Выбор профиля](#выбор-профиля) · [Проверки](#проверки) · [Сценарии](#сценарии) · [Лимиты](#лимиты) · [Интеграции](#интеграции)
 
 ## Применение изменений
 
-После проверок Flow воспроизводит патч на чистой копии и передает его на первое ревью (`mini_review`). Если ревьюер одобрил патч, начинается итоговое ревью (`review`).
+После проверок Flow воспроизводит патч на чистой копии. Встроенный профиль передает его на `review`. На уровне L тот же патч независимо проверяет `extra_review`.
 
-Когда оба ревьюера одобрят патч, Flow сохранит `result.patch` и по умолчанию внесет изменения в рабочие файлы. Индекс Git останется прежним. Flow не создаст коммит.
+Когда патч получит все необходимые одобрения, Flow сохранит `result.patch` и по умолчанию внесет изменения в рабочие файлы. Индекс Git останется прежним. Flow не создаст коммит.
 
 **Чтобы оставить рабочие файлы без изменений, передайте `--patch-only`.** Флаг действует на один запуск и не отключает вызовы моделей, проверки и ревью. В JSON профиля такой настройки нет.
 
@@ -39,10 +39,10 @@
 | Команда | По умолчанию | Как сменить источник |
 |---|---|---|
 | `./sdlc DIR`, `./sdlc start DIR` | Рабочая папка | `--committed` выбирает `HEAD` |
-| `./sdlc run --auto` | `HEAD` | `--worktree` выбирает рабочую папку |
+| `./sdlc run --auto` | `HEAD` в репозитории, текущие файлы в обычной папке | `--worktree` выбирает рабочую папку, `--committed` требует `HEAD` |
 | `./sdlc run --prepared FILE`, прямой `./sdlc run` | `HEAD` | Рабочая папка недоступна |
 
-В рабочей папке Flow учитывает доступные незакоммиченные правки. Для `HEAD` нужен корень репозитория Git с коммитом.
+В рабочей папке Flow учитывает новые файлы и локальные правки. В папке без репозитория он создает и проверяет патч с помощью системных `diff` и `patch`. Git для этого не нужен. Для `HEAD` укажите корень Git-репозитория с коммитом.
 
 Перед записью Flow сверяет рабочие файлы со снимком. Если выбран `HEAD`, применению патча может помешать даже локальная правка в файле, доступном только для чтения.
 
@@ -121,13 +121,22 @@ Flow по очереди выполняет проверки из `checks` на 
 ```json
 {
   "roles": {
-    "explore":     {"provider": "openai-codex", "model": "gpt-6-luna", "thinking": "high"},
-    "plan":        {"provider": "openai-codex", "model": "gpt-6.2-sol", "thinking": "high"},
-    "plan_review": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"},
-    "code":        {"provider": "openai-codex", "model": "gpt-6.2-sol", "thinking": "medium"},
-    "tests":       {"provider": "openai-codex", "model": "gpt-6.1-sol", "thinking": "medium"},
-    "mini_review": {"provider": "openai-codex", "model": "gpt-6.2-astra", "thinking": "medium"},
-    "review":      {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"}
+    "explore": {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "high"},
+    "plan": {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "high"},
+    "plan_review": {"provider": "openai-codex", "model": "gpt-6.2-sol", "thinking": "high"},
+    "code": {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "high"},
+    "tests": {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "high"},
+    "review": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"},
+    "extra_review": {"provider": "claude-code", "model": "claude-opus-5-6", "thinking": "high"}
+  },
+  "fallbacks": {
+    "explore": {"provider": "openai-codex", "model": "gpt-6-luna", "thinking": "high"},
+    "plan": {"provider": "openai-codex", "model": "gpt-6-luna", "thinking": "high"},
+    "plan_review": {"provider": "opencode-go", "model": "glm-5.3-flash", "thinking": "high"},
+    "code": {"provider": "openai-codex", "model": "gpt-6-luna", "thinking": "high"},
+    "tests": {"provider": "openai-codex", "model": "gpt-6-luna", "thinking": "high"},
+    "review": {"provider": "opencode-go", "model": "glm-5.3-flash", "thinking": "high"},
+    "extra_review": {"provider": "openai-codex", "model": "gpt-6.2-astra", "thinking": "high"}
   },
   "format_correction": "direct",
   "allow_single_writer": true,
@@ -147,7 +156,7 @@ Flow по очереди выполняет проверки из `checks` на 
   "question_timeout": 300,
   "limits": {
     "files": 64, "input_bytes": 2097152, "output_bytes": 8388608,
-    "plan_retries": 1, "repair_retries": 1
+    "plan_retries": 1, "repair_retries": 2
   }
 }
 ```
@@ -231,13 +240,22 @@ Flow по очереди выполняет проверки из `checks` на 
 ```json
 {
   "roles": {
-    "explore":     {"provider": "openai-codex", "model": "gpt-6-luna", "thinking": "high"},
-    "plan":        {"provider": "openai-codex", "model": "gpt-6.2-sol", "thinking": "high"},
-    "plan_review": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"},
-    "code":        {"provider": "openai-codex", "model": "gpt-6.2-sol", "thinking": "medium"},
-    "tests":       {"provider": "openai-codex", "model": "gpt-6.1-sol", "thinking": "medium"},
-    "mini_review": {"provider": "openai-codex", "model": "gpt-6.2-astra", "thinking": "medium"},
-    "review":      {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"}
+    "explore": {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "high"},
+    "plan": {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "high"},
+    "plan_review": {"provider": "openai-codex", "model": "gpt-6.2-sol", "thinking": "high"},
+    "code": {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "high"},
+    "tests": {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "high"},
+    "review": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"},
+    "extra_review": {"provider": "claude-code", "model": "claude-opus-5-6", "thinking": "high"}
+  },
+  "fallbacks": {
+    "explore": {"provider": "openai-codex", "model": "gpt-6-luna", "thinking": "high"},
+    "plan": {"provider": "openai-codex", "model": "gpt-6-luna", "thinking": "high"},
+    "plan_review": {"provider": "opencode-go", "model": "glm-5.3-flash", "thinking": "high"},
+    "code": {"provider": "openai-codex", "model": "gpt-6-luna", "thinking": "high"},
+    "tests": {"provider": "openai-codex", "model": "gpt-6-luna", "thinking": "high"},
+    "review": {"provider": "opencode-go", "model": "glm-5.3-flash", "thinking": "high"},
+    "extra_review": {"provider": "openai-codex", "model": "gpt-6.2-astra", "thinking": "high"}
   },
   "format_correction": "direct",
   "allow_single_writer": true,
@@ -256,7 +274,7 @@ Flow по очереди выполняет проверки из `checks` на 
   "timeout": 300,
   "limits": {
     "files": 64, "input_bytes": 2097152, "output_bytes": 8388608,
-    "plan_retries": 1, "repair_retries": 1
+    "plan_retries": 1, "repair_retries": 2
   }
 }
 ```
@@ -278,7 +296,7 @@ Flow по очереди выполняет проверки из `checks` на 
 
 Разделяйте части пути знаком `/`. Маски не поддерживаются. Не используйте пустые части, `.`, `..`, `.git`, обратную косую черту и управляющие символы. Одиночная `.` допустима только в `roots`. Проверьте, что пути не совпадают после нормализации Unicode и регистра.
 
-[Общие фильтры](../internal/flow/discovery.go) исключают, например, `.env`, `.env.*`, ключи, часть lock-файлов, `node_modules`, `vendor`, `dist` и `build`. В [рабочей папке](../internal/flow/worktree.go) Flow также учитывает правила игнорирования Git и по умолчанию пропускает скрытые пути. Для [`.memory-bank/`](#только-документация) есть исключение.
+[Общие фильтры](../internal/flow/discovery.go) исключают, например, `.env`, `.env.*`, ключи, часть lock-файлов, `node_modules`, `vendor`, `dist` и `build`. В [рабочей папке](../internal/flow/worktree.go) Flow пропускает скрытые пути и учитывает правила игнорирования. В репозитории их проверяет Git. В обычной папке [встроенный обработчик](../internal/flow/plain_folder.go) читает локальные `.gitignore`, включая вложенные. Поддерживаются маски `*`, `?`, `**`, классы символов, привязка к каталогу и исключения `!`. Если локальный `.gitignore` нельзя безопасно прочитать, Flow остановится. Проверьте, что это обычный файл в UTF-8 размером до 1 МиБ без ссылок. Для [`.memory-bank/`](#только-документация) есть исключение.
 
 Допустим только текст в UTF-8. Flow проверяет на признаки секретов и исходные файлы, и правки авторов. В `secret_patterns` можно добавить до 32 регулярных выражений Go длиной до 256 байт каждое.
 
@@ -310,14 +328,18 @@ Flow по очереди выполняет проверки из `checks` на 
 
 ## Роли
 
-В `roles` укажите все семь ролей из [примера](#пример-для-python), даже если для задачи достаточно одного автора. У каждой роли ровно три поля.
+В `roles` укажите все семь ролей из [встроенного профиля](../configs/defaults.json), даже если для задачи достаточно одного автора. У каждой роли ровно три поля.
 
 - `provider` и `model` - идентификаторы настроенного провайдера и модели. Допустимы латинские буквы, цифры и знаки `_.:/@+-`. Первый символ - буква или цифра
-- Для `thinking` выберите `off`, `minimal`, `low`, `medium`, `high`, `xhigh` или `max`. Провайдер должен поддерживать выбранное значение
+- Для `thinking` выберите `low`, `medium`, `high`, `xhigh` или `max`. В Pi доступны также `off` и `minimal`. Проверьте, поддерживает ли модель выбранное значение
 
-Для `plan` и `plan_review` выберите две разные модели. Для `code`, `tests`, `mini_review` и `review` нужны четыре разные модели.
+Для `plan` и `plan_review` выберите две разные модели. Flow сравнивает их имена без учета регистра и распознает известные псевдонимы DeepSeek и GLM. Сменить только провайдера или уровень рассуждений недостаточно.
 
-Flow сравнивает имена без учета регистра. Сменить только провайдера или уровень рассуждений недостаточно. Без `route_policy` Flow повторяет проверку после нормализации известных псевдонимов DeepSeek и GLM.
+Во встроенном профиле `explore` выбирает файлы и оценивает [уровень задачи](models.md#семь-ролей). Для S достаточно плана от `plan`. Для M и L его проверяет `plan_review`. Авторы `code` и `tests` могут использовать одну модель. Готовый патч проверяет `review`, а на уровне L параллельно с ним работает `extra_review`. Ревьюерам патча нужны разные модели, независимые от авторов.
+
+В `fallbacks` можно указать для каждой роли один запасной маршрут с полями `provider`, `model` и `thinking`. Если квота закончилась до начала ответа, Flow попробует запасной маршрут с учетом уже использованных моделей. Роли без записи в `fallbacks` работают без резерва. Когда меняете основной маршрут, проверьте и запасной.
+
+Профиль с `mini_review` вместо `extra_review` сохраняет два последовательных ревью патча. Без `route_policy` в нем можно выбрать одну модель для `code`, `tests`, `mini_review` и `review`. Для независимого ревью рекомендуем разные модели. Поле `fallbacks` доступно только с `extra_review`.
 
 | Поле | Во встроенном профиле | Если поле пропущено |
 |---|---|---|
@@ -330,13 +352,13 @@ Flow сравнивает имена без учета регистра. Сме�
 
 В режиме `advisor` советник получает категорию ошибки и, если доступна, оценку классификатора Jev через Node.js и Pi SDK. При разборе дополнения разрешен прямой повтор без советника.
 
-Без `route_policy` Flow вызывает роли через Pi. Советник по формату использует `openai-codex/gpt-6.3-astra` с `medium`.
+Flow вызывает модели через Pi. Для маршрутов `claude-code` в профиле с `extra_review` или в [матрице подписок](models.md#маршруты-по-подписке) он запускает отдельный CLI `claude`. Нужен вход по подписке Claude.ai. Вне матрицы советник по формату использует `openai-codex/gpt-6.3-astra` с `medium`.
 
-При RED Flow может обратиться к той же модели, чтобы выбрать автора исправления. Если ее нет ни в `mini_review`, ни в `review`, выбор остановится с `repair_reviewer_missing`. Если модель есть, `repair_private_context` указывает на [открытый вопрос, ответ в текущем процессе или уточнение](models.md#когда-flow-вызывает-советника). Сохраненный ответ при [продолжении задачи в CI](ci-questions.md) вызову не мешает. С `--docs` исправление сразу получает `code`.
+При RED от встроенной проверки Flow выбирает автора по пути файла с ошибкой. Для внешней команды может понадобиться советник. Если нужен советник, а [подходящего маршрута](models.md#когда-flow-вызывает-советника) нет, выбор остановится с `repair_reviewer_missing`. Если модель есть, `repair_private_context` указывает на [открытый вопрос, ответ в текущем процессе или уточнение](models.md#когда-flow-вызывает-советника). Сохраненный ответ при [продолжении задачи в CI](ci-questions.md) вызову не мешает. С `--docs` исправление сразу получает `code`.
 
 ### Маршруты по подписке
 
-В `route_policy` укажите `matrix` и `usage_credits_disabled: true`. Так вы подтверждаете, что у провайдера уже отключен расход дополнительных кредитов. Флаг не меняет настройки оплаты.
+Готовые матрицы требуют профиля с `mini_review` без `fallbacks`. В `route_policy` укажите `matrix` и `usage_credits_disabled: true`. Так вы подтверждаете, что у провайдера уже отключен расход дополнительных кредитов. Флаг не меняет настройки оплаты.
 
 - Для `subscription-v2` замените `roles` и добавьте `route_policy` из [фрагмента v2](../configs/subscription-v2.example.json). Только в этой матрице `tests` и `mini_review` могут использовать одну модель DeepSeek
 - Для `subscription-v1` возьмите [фрагмент v1](../configs/subscription-route-policy.example.json). Он подходит только для семи исходных ролей из `originalSubscriptionRoles` в [routing.go](../internal/flow/routing.go). После сверки Flow подставит маршруты из матрицы
@@ -357,9 +379,9 @@ Flow пропускает маршруты, которые нарушают не
 | `limits.input_bytes` | 2097152 | Размер задачи, снимка и каждого запроса к роли в байтах с учетом служебных данных |
 | `limits.output_bytes` | 8388608 | Размер вывода процесса в байтах |
 | `limits.plan_retries` | 1 | Число доработок отклоненного плана в одной ревизии |
-| `limits.repair_retries` | 1 | Число исправлений за весь запуск. Лимит общий для RED и отказов на первом ревью (`mini_review`) |
+| `limits.repair_retries` | 2 | Число волн исправлений за весь запуск. Лимит общий для RED и замечаний ревьюеров к патчу |
 
-Отказ на итоговом ревью (`review`) останавливает запуск, даже если попытки исправления остались.
+В одной волне авторы могут параллельно исправить код и тесты. Если кандидат не меняется, Flow останавливается с `repair_unchanged`. Отказ без `repair_paths` завершает запуск. В старом профиле с `mini_review` итоговый отказ `review` всегда завершает запуск.
 
 Во всех пяти обязательных полях `limits` укажите целые числа. Ноль допустим только для повторов.
 
@@ -435,7 +457,7 @@ work=$(cd "$work" && pwd -P) &&
 | `prepare --selection FILE` | Для ручного выбора укажите `input_paths`, `write_paths` и `scenario`. Оба списка записи должны быть непустыми. С `--auto` ручной выбор несовместим |
 | Прямой `run` без `--auto` и `--prepared` | В профиле нужны оба непустых списка записи и `input_paths`. Включите в `input_paths` все существующие файлы из списков записи. Флаг `--unborn-fixture` предназначен для тестового репозитория Git без коммита |
 | `answer` | Чтобы ответить на вопрос, передайте текущий ID из `question.json` и файл с `{"text":"..."}` или `{"choiceId":"..."}` |
-| `ask` | Задайте отдельный вопрос по активному снимку без изменения задачи |
+| `ask` | Задайте отдельный вопрос по активному снимку без изменения задачи. Укажите в `--config` тот же файл, с которым запущен `run`. Сохраните основной и запасной маршруты `explore` |
 | `amend` | Для приватного дополнения используйте `--file` (до 4096 байт) или `--bundle`. При `--text` текст виден в аргументах процесса |
 
 Если потеряли результат отправки дополнения, проверьте `receipt` по исходному ID. Статусы `queued` и `duplicate` подтверждают прием. По итогам запуска проверьте, применил ли Flow дополнение.

@@ -84,9 +84,9 @@ func TestWriterAssignment(t *testing.T) {
 	startProcess = func(*exec.Cmd) error {
 		return errors.New("Запуск автора запрещен в этом тесте")
 	}
-	job := writerJob{role: "code", paths: []string{"a.md"}}
+	job := roleJob{role: "code", paths: []string{"a.md"}}
 	for _, path := range []string{"a.md", "outside.md"} {
-		jobs := []writerJob{job, {role: "code", paths: []string{path}}}
+		jobs := []roleJob{job, {role: "code", paths: []string{path}}}
 		if err := w.runWriters(jobs, sourceFiles{}); err == nil || w.attempt != 0 {
 			t.Fatal("Запустились авторы с повторным или недоступным путем", path)
 		}
@@ -104,6 +104,35 @@ func TestWriterAssignment(t *testing.T) {
 	w.checkpoint.questionAttempt = "r1:2"
 	if _, _, err := w.resumeQuestion(s, roleResult{parsed: q}, nil); err != invalidCheckpoint || len(w.decisions) != 0 {
 		t.Fatal("Первый автор получил ответ на такой же вопрос второго автора")
+	}
+}
+
+func TestWriterStructureRedScope(t *testing.T) {
+	w := &workflow{config: &config{writePaths: map[string][]string{
+		"code": {"app.go", "other.go"}, "tests": {"app_test.go", "other_test.go"},
+	}}}
+	report := object{"exit_code": 1, "stderr": "structure: \"app.go\": invalid Go syntax at line 1"}
+	owner := func(testsOnly bool) (string, []string, error) {
+		return w.redRepairOwner("red", []object{report}, testsOnly)
+	}
+	if author, _, err := owner(false); err != nil || author != "" {
+		t.Fatal("Вывод команды не должен определять автора", err)
+	}
+	for _, path := range []string{"read-only.go", "app.go"} {
+		report["failed_path"] = path
+		if _, _, err := owner(path == "app.go"); err == nil || w.reasonCode != "repair_unresolved" {
+			t.Fatal("Доработка вышла за пределы разрешенных файлов", path, err)
+		}
+	}
+	report["failed_path"] = "app_test.go"
+	if author, paths, err := owner(true); err != nil || author != "tests" || !slices.Equal(paths, []string{"app_test.go"}) {
+		t.Fatal("Для исправления нужен только тест с ошибкой", err)
+	}
+	w.checkpoint = &roleCheckpoint{pendingRepair: object{"stage": "tests", "status": "red", "check_id": "check:1",
+		"exit_code": json.Number("1"), "write_paths": []any{"app_test.go"}}}
+	report["failed_path"] = "other_test.go"
+	if _, _, err := owner(false); err != changedRed {
+		t.Fatal("После ответа изменился файл с ошибкой", err)
 	}
 }
 
@@ -145,9 +174,9 @@ func TestWriterBatchDeferredQuestions(t *testing.T) {
 		ready[i] = fmt.Sprintf("page-%02d.md", i)
 	}
 	all := slices.Concat(ready, paths)
-	jobs := make([]writerJob, len(paths))
+	jobs := make([]roleJob, len(paths))
 	for i, path := range paths {
-		jobs[i] = writerJob{role: "code", paths: []string{path},
+		jobs[i] = roleJob{role: "code", paths: []string{path},
 			pack: object{"documentation": object{"phase": "write", "wave": 2, "writer": i + 1, "writers": len(paths)}},
 			ref:  object{"docs_phase": "write", "docs_waves": 2, "docs_wave": 2, "docs_writer": i + 1, "docs_writers": len(paths)}}
 	}

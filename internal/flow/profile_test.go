@@ -79,17 +79,21 @@ func TestEmbeddedStartProfile(t *testing.T) {
 	if c.subscriptionRoutes || c.raw["route_policy"] != nil || c.formatCorrection != "direct" || !c.allowSingleWriter ||
 		c.automatic == nil || !slices.Equal(c.automatic.roots, []string{"."}) || c.timeout != 300*time.Second ||
 		c.questionTimeout != c.timeout || c.fileLimit != 64 || c.inputLimit != 2<<20 || c.outputLimit != 8<<20 ||
-		c.planRetries != 1 || c.repairRetries != 1 {
+		c.planRetries != 1 || c.repairRetries != 2 || !c.tiered() {
 		t.Fatal("wrong built-in policy")
 	}
-	models := []string{"gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.3-astra"}
-	for i, role := range roles {
-		effort := "medium"
-		if i < 3 {
-			effort = "high"
+	for _, role := range tieredRoles {
+		want := goDeepSeekHigh
+		switch role {
+		case "plan_review":
+			want = modelRoute{astraProvider, "gpt-6.2-sol", "high"}
+		case "review":
+			want = astra63
+		case "extra_review":
+			want = modelRoute{claudeProvider, "claude-opus-5-6", "high"}
 		}
-		if routeOf(c.roles[role]) != (modelRoute{"openai-codex", models[i], effort}) {
-			t.Fatalf("wrong built-in role %s", role)
+		if got := c.routesFor(role); len(got) != 2 || got[0] != want {
+			t.Fatalf("wrong built-in role %s: %v", role, got)
 		}
 	}
 	if len(c.checks) != 1 || !c.checks[0].structural() || len(c.checks[0].red) != 1 || !c.checks[0].red[1] {
@@ -106,6 +110,65 @@ func TestEmbeddedStartProfile(t *testing.T) {
 	profileOutput(t, 3, "config", "--resolve", filepath.Join(repo, "config.json"))
 	if _, err := os.Stat(filepath.Join(root, "xdg")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("reading defaults created a directory")
+	}
+}
+
+func TestClaudeReviewEfforts(t *testing.T) {
+	c := config{routeMatrix: tieredMatrix}
+	for _, effort := range []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"} {
+		route := modelRoute{claudeProvider, "claude-opus-5-6", effort}
+		_, err := c.parseRoute(route.selection(), "extra_review")
+		if (err != nil) != (effort == "off" || effort == "minimal") {
+			t.Errorf("effort %s: %v", effort, err)
+		}
+	}
+}
+
+func TestEffectiveTierOnlyRaisesRisk(t *testing.T) {
+	for _, tc := range []struct {
+		declared, want string
+		files          []string
+	}{
+		{"S", "S", []string{"src/slug.py", "tests/test_slug.py"}},
+		{"S", "M", []string{"a", "b", "c"}},
+		{"S", "M", []string{"pkg/API/handlers.go"}},
+		{"S", "M", []string{"pkg/APIHandler.go"}},
+		{"S", "L", []string{"pkg/loginHandler.go"}},
+		{"S", "L", []string{"pkg/userSession.go"}},
+		{"S", "M", []string{"package.json"}},
+		{"S", "M", []string{"configs/defaults.json"}},
+		{"S", "M", []string{"app/userSettings.ts"}},
+		{"S", "L", []string{"src/userAuth.ts"}},
+		{"S", "S", []string{"src/author.ts"}},
+		{"S", "M", []string{"user_settings.go"}},
+		{"M", "M", []string{"a", "b", "c", "d", "e", "f"}},
+		{"M", "L", []string{"a", "b", "c", "d", "e", "f", "g"}},
+		{"S", "L", []string{"db/migrations/change.sql"}},
+		{"M", "L", []string{"src/permissions.ts"}},
+		{"S", "L", []string{"infra/main.tf"}},
+		{"L", "L", []string{"simple.py"}},
+	} {
+		if got := effectiveTier(tc.declared, tc.files); got != tc.want {
+			t.Errorf("%s %v: got %s, want %s", tc.declared, tc.files, got, tc.want)
+		}
+	}
+}
+
+func TestTieredReviewerCannotReuseWriterAfterFallback(t *testing.T) {
+	var state routeState
+	for _, role := range writers {
+		r := routeReservation{role, role}
+		if conflict := state.claim(tieredMatrix, r, goDeepSeekHigh); conflict != "" {
+			t.Fatal(conflict)
+		}
+		state.complete(r, goDeepSeekHigh, true)
+	}
+	for _, role := range []string{"review", "extra_review"} {
+		r := routeReservation{role, role}
+		alias := modelRoute{ccProvider, strings.ToUpper(ccDeepSeek.model), "high"}
+		if conflict := state.claim(tieredMatrix, r, alias); conflict != "model_conflict" {
+			t.Fatal("reviewer reused writer under an alias", role)
+		}
 	}
 }
 
@@ -241,7 +304,7 @@ func TestStartProfileStrictPathsAndSafeDiagnostics(t *testing.T) {
 	}
 }
 
-func TestProfileOptionsAndModelIndependence(t *testing.T) {
+func TestProfileOptionsAndModelSharing(t *testing.T) {
 	value, err := strictJSON([]byte(configs.DefaultProfile))
 	if err != nil {
 		t.Fatal(err)
@@ -270,6 +333,19 @@ func TestProfileOptionsAndModelIndependence(t *testing.T) {
 		}
 	}
 	profiles := raw["roles"].(object)
+	// В прежних профилях роли авторов и обоих ревьюеров можно совмещать.
+	delete(raw, "fallbacks")
+	delete(profiles, "extra_review")
+	for _, role := range []string{"code", "tests", "mini_review", "review"} {
+		profiles[role] = goDeepSeekHigh.selection()
+	}
+	if _, err := parseProfile(raw, true); err != nil {
+		t.Fatalf("rejected one model for both authors and both reviewers: %v", err)
+	}
+	profiles["plan"], profiles["plan_review"] = goGLM.selection(), goGLM.selection()
+	if _, err := parseProfile(raw, true); err == nil {
+		t.Fatal("accepted the same model for plan and plan_review")
+	}
 	profiles["plan"], profiles["plan_review"] = ccGLM.selection(), goGLM.selection()
 	if _, err := parseProfile(raw, true); err == nil {
 		t.Fatal("accepted a plan reviewed by the same physical model")
@@ -288,8 +364,8 @@ func TestProfileOptionsAndModelIndependence(t *testing.T) {
 			t.Fatalf("rejected %s: %v", matrix, err)
 		}
 	}
-	if _, err := parseProfile(raw, true); err == nil {
-		t.Fatal("accepted physical aliases outside the route matrix")
+	if _, err := parseProfile(raw, true); err != nil {
+		t.Fatalf("rejected matching tests and mini_review models outside the route matrix: %v", err)
 	}
 }
 

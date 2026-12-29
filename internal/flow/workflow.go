@@ -19,36 +19,36 @@ import (
 )
 
 type workflow struct {
-	ctx                                context.Context
-	repo, out, task, piDir, executable string
-	repoInfo                           os.FileInfo
-	patchOnly, applied                 bool
-	config                             *config
-	directory                          *runJournal
-	amendmentInput, publication        object
-	profilePath, reasonCode, scenario  string
-	redAdvisorFailure                  piFailure
-	redAdvisorRouting                  any
-	piUsage                            *piUsage
-	routeState                         *routeState
-	autoTree                           *headTree
-	available, docTargets              stringSet
-	decisions                          []object
-	deferred                           *deferredRun
-	checkpoint                         *roleCheckpoint
-	waitMS, answers                    int
-	previousPlan                       object
-	current                            sourceFiles
-	testsOnly                          bool
-	bundle, askBundle                  *inputBundle
-	imageModels                        map[string]bool
-	analyzed                           []analyzedAmendment
-	analyzing                          *analyzedAmendment
-	questionTimeout                    time.Duration
-	question                           *pendingQuestion
-	activeAuthors                      map[string]step
-	authorModels                       map[string][]object
-	revision, attempt, repairsLeft     int
+	ctx                                 context.Context
+	repo, out, task, piDir, executable  string
+	repoInfo                            os.FileInfo
+	patchOnly, applied                  bool
+	config                              *config
+	directory                           *runJournal
+	amendmentInput, publication         object
+	profilePath, reasonCode, scenario   string
+	redAdvisorFailure                   piFailure
+	redAdvisorRouting                   any
+	piUsage                             *piUsage
+	routeState                          *routeState
+	autoTree                            *headTree
+	available, docTargets, sharedInputs stringSet
+	decisions                           []object
+	deferred                            *deferredRun
+	checkpoint                          *roleCheckpoint
+	waitMS, answers                     int
+	previousPlan                        object
+	current                             sourceFiles
+	testsOnly                           bool
+	bundle, askBundle                   *inputBundle
+	imageModels                         map[string]bool
+	analyzed                            []analyzedAmendment
+	analyzing                           *analyzedAmendment
+	questionTimeout                     time.Duration
+	question                            *pendingQuestion
+	activeAuthors                       map[string]step
+	authorModels                        map[string][]object
+	revision, attempt, repairsLeft      int
 }
 
 type piTotals struct {
@@ -228,8 +228,9 @@ func (w *workflow) begin(specs []step, allowAmend, active bool) ([]step, error) 
 				return err
 			}
 		}
+		charged := false
 		for _, s := range specs {
-			chargeRepair := s.ref["repair"] == true && s.ref["continuation_of"] == nil
+			chargeRepair := !charged && s.ref["repair"] == true && s.ref["continuation_of"] == nil
 			if chargeRepair && w.repairsLeft == 0 {
 				return w.stopFor("repair_limit", "repair limit reached; see journal and attempt artifacts")
 			}
@@ -242,6 +243,7 @@ func (w *workflow) begin(specs []step, allowAmend, active bool) ([]step, error) 
 			}
 			steps = append(steps, s)
 			if chargeRepair {
+				charged = true
 				w.repairsLeft--
 			}
 			if active {
@@ -455,7 +457,7 @@ func (w *workflow) checks(attempt string, files sourceFiles, ref object) ([]obje
 			return nil, nil, "", err
 		}
 		report := object{"argv": check.argv, "exit_code": result.code, "stdout": textWithReplacement(result.stdout), "stderr": textWithReplacement(result.stderr)}
-		if check.documentation() && result.code != 0 && result.failedPath != "" {
+		if (check.structural() || check.documentation()) && result.code != 0 && result.failedPath != "" {
 			report["failed_path"] = result.failedPath
 		}
 		evidence = append(evidence, report)
@@ -542,6 +544,9 @@ func (w *workflow) approvedPlan(pack object, docs *docsPipeline) (object, error)
 				return nil, w.stopFor("docs_plan", err.Error())
 			}
 		}
+		if w.config.tiered() && pack["tier"] == "S" {
+			return plan, nil
+		}
 		outcome, err := w.role("plan_review", merge(pack, object{"plan": plan, "plan_attempt": i + 1}), true, nil, nil)
 		if err != nil {
 			return nil, err
@@ -561,9 +566,11 @@ func (w *workflow) approvedPlan(pack object, docs *docsPipeline) (object, error)
 	return nil, w.stopFor("plan_retry_limit", w.reviewRejection("plan_review: reject; plan retry limit reached", reason))
 }
 
-func (w *workflow) applyChanges(files sourceFiles, role string, result roleResult) {
+func (w *workflow) applyChanges(files sourceFiles, role string, result roleResult) bool {
+	changed := false
 	for path, data := range result.parsed.(changes) {
 		file, ok := files[path]
+		changed = changed || !ok || !bytes.Equal(file.data, data)
 		if !ok {
 			file.mode = 0644
 		}
@@ -576,38 +583,46 @@ func (w *workflow) applyChanges(files sourceFiles, role string, result roleResul
 	author := object{"role": role, "provider": result.route.provider, "model": result.route.model}
 	for _, previous := range w.authorModels[role] {
 		if maps.Equal(previous, author) {
-			return
+			return changed
 		}
 	}
 	w.authorModels[role] = append(w.authorModels[role], author)
+	return changed
 }
 
-func (w *workflow) miniRepairAuthor(paths []string) (string, error) {
+func (w *workflow) repairAuthor(paths []string) (string, error) {
 	author := ""
 	for _, path := range paths {
 		code := slices.Contains(w.config.writePaths["code"], path)
 		tests := slices.Contains(w.config.writePaths["tests"], path)
 		if code == tests {
-			return "", stopped("%s", w.reviewRejection("mini_review: repair path has no unique writer", path))
+			return "", stopped("%s", w.reviewRejection("repair path has no unique writer", path))
 		}
 		owner := "code"
 		if tests {
 			owner = "tests"
 		}
 		if author != "" && author != owner {
-			return "", stopped("mini_review: repair paths span code and tests writers")
+			return "", stopped("repair paths span code and tests writers")
 		}
 		author = owner
 	}
 	return author, nil
 }
 
-func (w *workflow) repair(author string, writePaths []string, original, files sourceFiles, pack object, problem object, candidateAttempt int, checkID string) error {
+func (w *workflow) checkRepairBudget(status string) error {
 	if err := w.amendmentBoundary(w.checkPendingAmendment); err != nil {
 		return err
 	}
 	if w.repairsLeft == 0 {
-		return w.stopFor("repair_limit", fmt.Sprintf("%s: repair limit reached; see journal and attempt artifacts", str(problem["status"])))
+		return w.stopFor("repair_limit", fmt.Sprintf("%s: repair limit reached; see journal and attempt artifacts", status))
+	}
+	return nil
+}
+
+func (w *workflow) repair(author string, writePaths []string, original, files sourceFiles, pack object, problem object, candidateAttempt int, checkID string) error {
+	if err := w.checkRepairBudget(str(problem["status"])); err != nil {
+		return err
 	}
 	candidate := implementation(original, files)
 	if author == "" {
@@ -645,19 +660,33 @@ func (w *workflow) repair(author string, writePaths []string, original, files so
 		}
 		return err
 	}
-	if w.checkpoint != nil {
-		w.checkpoint.pendingRepair = nil
+	w.recordRepairs([]roleJob{{role: author, paths: writePaths}}, []roleResult{outcome})
+	if !w.applyChanges(files, author, outcome) {
+		return w.unchangedRepair()
 	}
-	w.applyChanges(files, author, outcome)
 	return nil
+}
+
+func (w *workflow) unchangedRepair() error {
+	return w.amendmentBoundary(func() error {
+		return w.stopBeforePublish("repair_unchanged", "repair returned the rejected candidate unchanged")
+	})
 }
 
 func (w *workflow) replay(attempt string, original, files sourceFiles) ([]byte, error) {
 	if err := materialize(filepath.Join(attempt, "baseline"), original); err != nil {
 		return nil, err
 	}
-	_, patch, err := w.git(attempt, []int{0, 1}, "diff", "--no-index", "--no-prefix", "--no-color", "--no-ext-diff", "--no-textconv",
-		"--no-renames", "--binary", "--full-index", "--", "baseline", "tree")
+	var patch []byte
+	var err error
+	replayFiles := original
+	plain := w.autoTree != nil && w.autoTree.folder != nil && w.autoTree.folder.gitDir == ""
+	if plain {
+		patch, replayFiles, err = w.plainPatch(attempt, original, files)
+	} else {
+		_, patch, err = w.git(attempt, []int{0, 1}, "diff", "--no-index", "--no-prefix", "--no-color", "--no-ext-diff", "--no-textconv",
+			"--no-renames", "--binary", "--full-index", "--", "baseline", "tree")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -665,10 +694,10 @@ func (w *workflow) replay(attempt string, original, files sourceFiles) ([]byte, 
 		return nil, err
 	}
 	replay := filepath.Join(attempt, "replay")
-	if err = materialize(replay, original); err != nil {
+	if err = materialize(replay, replayFiles); err != nil {
 		return nil, err
 	}
-	if len(patch) > 0 {
+	if !plain && len(patch) > 0 {
 		result, err := runProcess(w.ctx, []string{w.executable, replayHelper}, replay, w.config.timeout, w.config.outputLimit, patch, gitEnv(replay), false)
 		if err != nil {
 			return nil, err
@@ -874,12 +903,31 @@ func (w *workflow) stopBeforePublish(code, message string) error {
 	})
 }
 
+// Полный вывод остается в checks.json. В запросах сохраняем начало и конец диагностики.
+func checkExcerpt(text string) string {
+	const limit = 4096
+	const omitted = "\n... [truncated] ...\n"
+	if len(text) <= limit {
+		return text
+	}
+	n := (limit - len(omitted)) / 2
+	return strings.ToValidUTF8(text[:n], "") + omitted + strings.ToValidUTF8(text[len(text)-n:], "")
+}
+
 func (w *workflow) runRevision(original sourceFiles, baseline, planInput object) error {
 	if err := w.amendmentBoundary(w.checkPendingAmendment); err != nil {
 		return err
 	}
 	if w.previousPlan != nil {
 		planInput = merge(planInput, object{"previous_plan": w.previousPlan, "implementation": implementation(original, w.current), "tests_only": w.testsOnly})
+	}
+	if w.config.tiered() {
+		if w.revision > 1 {
+			planInput = merge(planInput, object{"tier": w.amendmentInput["tier"]})
+		}
+		if err := w.preflightClaude(str(planInput["tier"])); err != nil {
+			return err
+		}
 	}
 	var docs *docsPipeline
 	if w.config.docs {
@@ -937,6 +985,9 @@ func (w *workflow) runRevision(original sourceFiles, baseline, planInput object)
 			return err
 		}
 		ref := object{"candidate_attempt": i, "artifact_dir": artifact}
+		if w.config.tiered() {
+			ref["tier"] = pack["tier"]
+		}
 		checks, screenshots, status, err := w.checks(attempt, files, ref)
 		if err != nil {
 			return err
@@ -948,6 +999,9 @@ func (w *workflow) runRevision(original sourceFiles, baseline, planInput object)
 			if nodeTestArgs(w.config.checks[i].argv) {
 				delete(report, "stdout")
 				delete(report, "stderr")
+			} else {
+				report["stdout"] = checkExcerpt(str(report["stdout"]))
+				report["stderr"] = checkExcerpt(str(report["stderr"]))
 			}
 		}
 		if status == "unknown" {
@@ -968,46 +1022,19 @@ func (w *workflow) runRevision(original sourceFiles, baseline, planInput object)
 		if err != nil {
 			return err
 		}
-		miniInput := evidence
-		if priorRejection != nil {
-			miniInput = merge(evidence, object{"prior_rejection": priorRejection})
-		}
-		mini, err := w.role("mini_review", miniInput, true, proof, nil)
+		deferredFix, err := w.reviewCandidate(evidence, proof, priorRejection, testsOnly)
 		if err != nil {
 			return err
 		}
-		if mini.status == "reject" {
-			rejection := mini.parsed.(miniRejection)
-			author, err := w.miniRepairAuthor(rejection.repairPaths)
-			if err != nil {
-				return w.stopFor("repair_unresolved", err.Error())
-			}
-			if testsOnly && author != "tests" {
-				return w.stopFor("repair_unresolved", "review requires changes outside the test update")
-			}
-			priorRejection = object{"reason": rejection.reason, "repair_paths": rejection.repairPaths}
+		if deferredFix != nil {
+			priorRejection = deferredFix
 			if w.checkpoint != nil {
 				w.checkpoint.priorRejection = priorRejection
 			}
-			problem := merge(priorRejection, object{"status": "mini_reject"})
-			if err = w.repair(author, rejection.repairPaths, original, files, pack, problem, i, ""); err != nil {
+			if err = w.repairReview(original, files, pack, priorRejection, i); err != nil {
 				return err
 			}
 			continue
-		}
-		// Фиксируем версию для review только после одобрения mini_review.
-		// После правок начинаем новую попытку с проверками, replay и mini_review
-		acceptance := object{"revision": w.revision, "candidate_attempt": i, "replay": "ok", "mini_review": mini.status}
-		final := merge(evidence, object{"acceptance": acceptance})
-		if !testsOnly {
-			delete(final, "previous_plan")
-		}
-		review, err := w.role("review", final, true, proof, nil)
-		if err != nil {
-			return err
-		}
-		if review.status == "reject" {
-			return w.stopFor("review_reject", w.reviewRejection("review: reject", str(review.parsed)))
 		}
 		return w.amendmentBoundary(func() error { return w.publish(attempt, files, patch, evidence, proof) })
 	}
@@ -1015,7 +1042,7 @@ func (w *workflow) runRevision(original sourceFiles, baseline, planInput object)
 
 func (w *workflow) run(unborn bool, discovery *discoveryStart) error {
 	w.piUsage = &piUsage{}
-	if w.config.subscriptionRoutes {
+	if w.config.routed() {
 		if w.routeState == nil {
 			w.routeState = &routeState{}
 		}
@@ -1190,9 +1217,15 @@ func (w *workflow) validateAmendmentResponse(answer any) (string, any, error) {
 		return "question", q, err
 	case "read":
 		// При разборе уточнения в запросе read допустимы только status и paths
-		return parseDiscovery(response, false)
+		return parseDiscovery(response)
 	case "ok":
 		keys := "status effect paths checkIds"
+		if w.config.tiered() && (response["effect"] == "contract" || response["effect"] == "tests") {
+			keys += " tier"
+			if !validTier(str(response["tier"])) {
+				return "", nil, errors.New("tier must be S, M or L for a contract or tests amendment")
+			}
+		}
 		if w.analyzing != nil && w.analyzing.bundle != nil && len(w.analyzing.bundle.Images) > 0 {
 			keys += " image_findings"
 			if strings.TrimSpace(str(response["image_findings"])) == "" {
@@ -1217,6 +1250,9 @@ func (w *workflow) validateAmendmentResponse(answer any) (string, any, error) {
 		effect = "unknown"
 	}
 	analysis := object{"effect": effect, "paths": paths, "checkIds": ids}
+	if tier, ok := response["tier"]; ok {
+		analysis["tier"] = tier
+	}
 	if notes, ok := response["image_findings"]; ok {
 		analysis["image_findings"] = notes
 	}
@@ -1319,6 +1355,13 @@ func (w *workflow) resolveAmendment(entry amendmentEntry) error {
 	case "report":
 		return nil
 	case "tests", "contract":
+		// Новые требования требуют проверки плана. Уже выбранный L не понижаем.
+		if w.config.tiered() && w.amendmentInput["tier"] != "L" {
+			w.amendmentInput["tier"] = "M"
+			if analysis["tier"] == "L" {
+				w.amendmentInput["tier"] = "L"
+			}
+		}
 		if a.effect == "contract" {
 			w.testsOnly = false
 		}

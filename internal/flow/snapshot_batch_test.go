@@ -47,6 +47,48 @@ func TestSnapshotBatch(t *testing.T) {
 		return tree
 	}
 
+	t.Run("explorer reads only unseen paths in request order", func(t *testing.T) {
+		tree := fixture(t, headers, body)
+		tree.w.config.automatic = &automaticPolicy{fileBytes: 2}
+		tree.w.config.fileLimit = 4
+		paths := []string{"copy", "cached", "b", "a"}
+		remaining := 5
+		seen := stringSet{"cached": true}
+		files, err := tree.readContext(paths, pathSet(paths), seen, &remaining)
+		if err != nil || remaining != 0 || len(seen) != 4 ||
+			string(jsonBytes(files)) != `[{"path":"copy","text":"a\n"},{"path":"b","text":"b"},{"path":"a","text":"a\n"}]` {
+			t.Fatalf("read: %v, remaining=%d, %v", files, remaining, err)
+		}
+		if _, err := tree.snapshot(); err != nil {
+			t.Fatal("snapshot must reuse the explorer cache", err)
+		}
+	})
+	for _, tc := range []struct {
+		name               string
+		remaining, perFile int
+	}{
+		{"explorer remaining bytes", 5, 2},
+		{"explorer per file", 6, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := fixture(t, headers)
+			tree.w.config.automatic = &automaticPolicy{fileBytes: tc.perFile}
+			paths := tree.w.config.inputPaths
+			tree.w.config.fileLimit = len(paths)
+			if _, err := tree.readContext(paths, pathSet(paths), stringSet{}, &tc.remaining); !errors.Is(err, errSnapshotLimit) {
+				t.Fatal("explorer limit", err)
+			}
+		})
+	}
+	t.Run("explorer checks permissions before reading", func(t *testing.T) {
+		tree := fixture(t)
+		tree.w.config.automatic = &automaticPolicy{fileBytes: 2}
+		tree.w.config.fileLimit = 4
+		remaining := 6
+		if _, err := tree.readContext([]string{"a", "b", "copy"}, pathSet([]string{"a", "b"}), stringSet{}, &remaining); err == nil {
+			t.Fatal("read outside the permitted paths")
+		}
+	})
 	t.Run("modes and cache", func(t *testing.T) {
 		tree := fixture(t, headers, body)
 		files, err := tree.snapshot()

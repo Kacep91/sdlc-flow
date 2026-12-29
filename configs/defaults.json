@@ -1,12 +1,21 @@
 {
   "roles": {
+    "explore": {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "high"},
+    "plan": {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "high"},
+    "plan_review": {"provider": "openai-codex", "model": "gpt-6.2-sol", "thinking": "high"},
+    "code": {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "high"},
+    "tests": {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "high"},
+    "review": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"},
+    "extra_review": {"provider": "claude-code", "model": "claude-opus-5-6", "thinking": "high"}
+  },
+  "fallbacks": {
     "explore": {"provider": "openai-codex", "model": "gpt-6-luna", "thinking": "high"},
-    "plan": {"provider": "openai-codex", "model": "gpt-6.2-sol", "thinking": "high"},
-    "plan_review": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"},
-    "code": {"provider": "openai-codex", "model": "gpt-6.2-sol", "thinking": "medium"},
-    "tests": {"provider": "openai-codex", "model": "gpt-6.1-sol", "thinking": "medium"},
-    "mini_review": {"provider": "openai-codex", "model": "gpt-6.2-astra", "thinking": "medium"},
-    "review": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"}
+    "plan": {"provider": "openai-codex", "model": "gpt-6-luna", "thinking": "high"},
+    "plan_review": {"provider": "opencode-go", "model": "glm-5.3-flash", "thinking": "high"},
+    "code": {"provider": "openai-codex", "model": "gpt-6-luna", "thinking": "high"},
+    "tests": {"provider": "openai-codex", "model": "gpt-6-luna", "thinking": "high"},
+    "review": {"provider": "opencode-go", "model": "glm-5.3-flash", "thinking": "high"},
+    "extra_review": {"provider": "openai-codex", "model": "gpt-6.2-astra", "thinking": "high"}
   },
   "format_correction": "direct",
   "allow_single_writer": true,
@@ -22,6 +31,6 @@
     "input_bytes": 2097152,
     "output_bytes": 8388608,
     "plan_retries": 1,
-    "repair_retries": 1
+    "repair_retries": 2
   }
 }

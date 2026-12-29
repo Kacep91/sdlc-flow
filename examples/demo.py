@@ -32,7 +32,8 @@ def demo(binary, root, docs=False):
     print(task)
     print(f'До исправления    slugify("{sample}") → {before}\n', flush=True)
 
-    profile = flow.direct_config()
+    profile = json.loads(subprocess.check_output([binary, "config"]))
+    profile["checks"] = flow.direct_config()["checks"]
     profile["checks"][0]["old_code"] = True
     config = root / "config.json"
     config.write_text(json.dumps(profile), encoding="utf-8")
@@ -51,7 +52,7 @@ def demo(binary, root, docs=False):
             f'slugify("{sample}") == "hello-world"',
         ],
     })
-    scenario["explore"].update(read=profile["input_paths"], **profile["write_paths"])
+    scenario["explore"].update(tier="M", read=["slug.py"], code=["slug.py"], tests=["tests/test_slug.py"])
     review = run_flow(binary, project, task, scenario, "--config", config)
     old_checks = [{"id": "check:1", "exit_code": 4}]
     if review.get("old_code_checks") != old_checks or review["checks"][0]["exit_code"] != 0:
@@ -82,7 +83,7 @@ def docs_demo(binary, project):
     waves = [["docs/usage.md"], ["docs/example.md"]]
     scenario = flow.happy_scenario(code=[{"status": "ok", "files": [{"path": name, "text": text}]}
                                          for name, text in pages.items()])
-    scenario["explore"].update(read=["slug.py"], code=list(pages), tests=[])
+    scenario["explore"].update(tier="M", read=["slug.py"], code=list(pages), tests=[])
     scenario["explore"] = [{"status": "read", "paths": ["slug.py"]}, scenario["explore"]]
     scenario["plan"].update(steps=[task], waves=waves, acceptance=["Из README.md открываются обе страницы и код."])
     print("Ответы моделей подготовлены заранее. Ссылки проверяет sdlc.")

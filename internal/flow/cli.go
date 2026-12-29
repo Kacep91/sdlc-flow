@@ -15,9 +15,11 @@ import (
 	"sdlc-flow/internal/projectpath"
 )
 
-const runUsage = `usage: sdlc run --repo REPO --task TASK --config CONFIG --out OUT [--unborn-fixture] [--quiet] [--prepared PATH | --auto [--worktree] [--docs]] [--bundle PATH] [--interactive] [--patch-only]
-После проверок и двух ревью SDLC сохраняет OUT/result.patch и применяет изменения к проекту.
+const runUsage = `usage: sdlc run --repo REPO --task TASK --config CONFIG --out OUT [--unborn-fixture] [--quiet] [--prepared PATH | --auto [--committed | --worktree] [--docs]] [--bundle PATH] [--interactive] [--patch-only]
+После проверок и обязательных ревью SDLC сохраняет OUT/result.patch и применяет изменения к проекту.
   --patch-only  Сохранить только патч, не менять проект
+  --auto        В репозитории читать HEAD, в обычной папке читать текущие файлы
+  --committed   Читать только HEAD, остановиться без репозитория (только с --auto)
   --worktree    Читать файлы из рабочей папки вместо HEAD (только с --auto)
   --docs        Создать или обновить документацию в .md и .mdx (только с --auto)
                 SDLC пишет страницы за 1–3 волны. Если нужна навигация,
@@ -35,7 +37,7 @@ const help = `SDLC  ·  Изменения в проекте
 
 В терминале введите задачу и нажмите Enter. Если stdin перенаправлен,
 SDLC читает задачу до EOF.
-После проверок и двух ревью SDLC сохраняет result.patch и применяет изменения к проекту.
+После проверок и обязательных ревью SDLC сохраняет result.patch и применяет изменения к проекту.
 При успехе в stdout будет только путь к патчу.
 
   --task FILE|-   Прочитать задачу из файла или stdin
@@ -68,14 +70,14 @@ SDLC читает задачу до EOF.
 
 Профили      init, config
 Интеграции   run, prepare, amend, ask, answer, receipt
-             sdlc run --auto [--worktree] [--docs] ...  ·  sdlc КОМАНДА --help`
+             sdlc run --auto [--committed | --worktree] [--docs] ...  ·  sdlc КОМАНДА --help`
 
 type cliArgs struct {
 	command                                string
 	values                                 map[string]string
 	unborn, help, quiet, interactive, auto bool
 	runBase                                time.Time
-	worktree, patchOnly, docs              bool
+	worktree, committed, patchOnly, docs   bool
 	repoInfo                               os.FileInfo
 	terminal                               *terminal
 	deferred                               *deferredRun
@@ -98,7 +100,7 @@ func isOptionToken(arg string, names []string) bool {
 	return !unicode.IsDigit(r) && !strings.ContainsRune(arg, ' ')
 }
 
-var privateRunOptions = []string{"prepared", "interactive", "bundle", "auto", "worktree", "patch-only", "docs"}
+var privateRunOptions = []string{"prepared", "interactive", "bundle", "auto", "worktree", "committed", "patch-only", "docs"}
 
 func parseCLI(args []string) (cliArgs, error) {
 	parsed := cliArgs{values: map[string]string{}}
@@ -170,7 +172,7 @@ func parseCLI(args []string) (cliArgs, error) {
 		switch name {
 		case "":
 			return parsed, fmt.Errorf("unrecognized argument: %s", arg)
-		case "help", "unborn-fixture", "quiet", "interactive", "auto", "worktree", "patch-only", "docs":
+		case "help", "unborn-fixture", "quiet", "interactive", "auto", "worktree", "committed", "patch-only", "docs":
 			if attached {
 				return parsed, fmt.Errorf("option --%s does not take a value", name)
 			}
@@ -187,6 +189,8 @@ func parseCLI(args []string) (cliArgs, error) {
 				parsed.auto = true
 			case "worktree":
 				parsed.worktree = true
+			case "committed":
+				parsed.committed = true
 			case "docs":
 				if parsed.docs {
 					return parsed, errors.New("--docs may be used only once")
@@ -223,11 +227,14 @@ func parseCLI(args []string) (cliArgs, error) {
 		if parsed.docs && !parsed.auto {
 			return parsed, errors.New("--docs requires --auto")
 		}
-		if parsed.worktree && (!parsed.auto || prepared || parsed.unborn) {
-			return parsed, errors.New("--worktree requires --auto without --prepared or --unborn-fixture")
+		if (parsed.worktree || parsed.committed) && !parsed.auto {
+			return parsed, errors.New("--worktree and --committed require --auto")
+		}
+		if parsed.worktree && parsed.committed {
+			return parsed, errors.New("--worktree and --committed are mutually exclusive")
 		}
 		if parsed.auto && (prepared || parsed.unborn) {
-			return parsed, errors.New("--auto requires a committed HEAD without --prepared")
+			return parsed, errors.New("--auto cannot be used with --prepared or --unborn-fixture")
 		}
 		if (prepared && parsed.unborn) || ((parsed.interactive || bundled) && !prepared && !parsed.auto) {
 			return parsed, errors.New("prepared run requires --prepared with a committed HEAD")
@@ -419,6 +426,13 @@ func runCLI(ctx context.Context, args cliArgs) (string, error) {
 		_, w.bundle, err = preparationBundle(ctx, args, repo, configuration)
 		if err != nil {
 			return "", autoRefusal(out, "bundle", bundleIssue(err))
+		}
+		if !args.worktree && !args.committed {
+			root, err := folderGitRoot(repo)
+			if err != nil {
+				return "", err
+			}
+			args.worktree = root == ""
 		}
 		if err = w.openAutomaticSource(args.worktree); err != nil {
 			return "", err

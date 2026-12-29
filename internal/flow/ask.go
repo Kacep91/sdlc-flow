@@ -35,8 +35,11 @@ func (w *workflow) storeActiveContext(baseline object) error {
 			baseline = merge(baseline, object{"mode": "documentation"})
 		}
 		data := object{"task": w.task, "baseline": baseline, "bundle": nil, "explore": w.config.roles["explore"]}
-		if w.config.subscriptionRoutes {
+		if w.config.routed() {
 			data["route_matrix"] = w.config.routeMatrix
+		}
+		if fallback, ok := w.config.fallbacks["explore"]; ok {
+			data["explore_fallback"] = fallback.selection()
 		}
 		if w.bundle != nil {
 			data["bundle"] = storedBundle(w.bundle)
@@ -232,8 +235,9 @@ func askCLI(ctx context.Context, args cliArgs) int {
 	repo := str(binding["repo"])
 	profile, config, err := preparationConfig(args.values["config"], repo)
 	route, _ := snapshot["explore"].(object)
+	fallback, _ := snapshot["explore_fallback"].(object)
 	if err != nil || profile != str(binding["profile"]) || !maps.Equal(route, config.roles["explore"]) ||
-		config.routeMatrix != str(snapshot["route_matrix"]) {
+		config.routeMatrix != str(snapshot["route_matrix"]) || config.fallbacks["explore"] != routeOf(fallback) {
 		return 2
 	}
 	name := args.values["bundle"]
@@ -252,7 +256,7 @@ func askCLI(ctx context.Context, args cliArgs) int {
 	}
 	w := &workflow{ctx: ctx, repo: repo, out: out, piDir: filepath.Join(out, "pi"), task: str(snapshot["task"]), config: config,
 		bundle: initial, askBundle: bundle, piUsage: &piUsage{}}
-	if config.subscriptionRoutes {
+	if config.routed() {
 		w.routeState = &routeState{directory: &d}
 	}
 	var pack object

@@ -161,12 +161,17 @@ if answers.get("_gate") and request["role"] == "explore":
             sys.exit(9)
         time.sleep(0.02)
 body = answers[request["role"]]
+if "repair" in request["package"] or request["package"].get("acceptance", {}).get("candidate_attempt", 1) > 1:
+    body = answers.get("_after_repair", {}).get(request["role"], body)
 if request["role"] == "code" and "waves" in answers.get("plan", {}):
     [target] = request["package"]["write_paths"]
     body = {**body, "files": [file for file in body["files"] if file["path"] == target]}
 if request["role"] == "explore" and "path_hints" not in request["package"]:
     body = {key: value for key, value in body.items() if key not in ("read", "code", "tests")}
+if request["role"] == "explore" and body.get("status") == "ok" and '"tier"' in request["instruction"]:
+    body.setdefault("tier", "M")
 message = {"role": "assistant", "provider": sys.argv[sys.argv.index("--provider") + 1],
+           "thinkingLevel": sys.argv[sys.argv.index("--thinking") + 1],
            "model": sys.argv[sys.argv.index("--model") + 1], "stopReason": "stop",
            "content": [{"type": "text", "text": json.dumps(body)}]}
 for event in [{"type": "session"}, {"type": "agent_start"}, {"type": "message_end", "message": {"role": "user", "content": images}}, {"type": "message_end", "message": message},
@@ -949,7 +954,7 @@ function expectedCohort(overrides = {}) {
     m.sqlite.prepare("UPDATE flow_runs SET exitCode = 2 WHERE id = ?").run(requestId);
     for (const code of [
       "amendment_scope", "amendment_unknown", "amendment_format", "source_changed", "repair_private_context", "repair_reviewer_missing",
-      "docs_plan", "docs_incomplete", "docs_draft",
+      "docs_plan", "docs_incomplete", "docs_draft", "repair_unchanged",
     ]) {
       const stopped = [...failedRows.slice(0, -1), { ...processTerminal, status: "stopped", reason_code: code, summary: privateStopText }];
       writeFileSync(journalPath, stopped.map(row => JSON.stringify(row)).join("\n") + "\n");
@@ -1110,6 +1115,21 @@ function assertCliRefused(reply) {
 }
 
 {
+  const folder = realpathSync(mkdtempSync(join(storageRoot, "auto-folder-")));
+  const m = host({ providerId: "codex" });
+  m.setEnvironmentPath(folder);
+  m.setRoots([]);
+  const inspection = await m.rpc("inspect", { threadId });
+  assert.equal(inspection.workingTree, true);
+  assert.equal(inspection.repo, folder);
+  assert.deepEqual(await m.prepare({ task: "Проверь папку" }), { state: "not_sent", reason: "preparation" });
+  const request = { threadId, projectId, requestId: randomUUID(), text: "Исправь slugify", attachments: [] };
+  assert.deepEqual(await m.rpc("submit", request), { state: "not_sent", reason: "binding" });
+  assert.equal(await m.rpc("submit", { ...request, workingTree: true }), "submitted");
+  assert.ok(m.requests[0].start.argv.includes("--worktree"));
+}
+
+{
   const folder = realpathSync(mkdtempSync(join(storageRoot, "plain-")));
   writeFileSync(join(folder, "slug.py"), SOURCE);
   const m = host({ providerId: "codex", workingTree: true, profile: "" });
@@ -1122,6 +1142,8 @@ function assertCliRefused(reply) {
   const blocked = { state: "not_sent", reason: "binding" };
   assert.deepEqual(await m.rpc("submit", draft), blocked, "a HEAD-only client cannot submit the working tree");
   m.settings.workingTree = false;
+  m.repoScan(false);
+  m.setRoots([folder]);
   assert.deepEqual(await m.rpc("submit", request), blocked, "an old popup cannot silently switch to HEAD");
   m.settings.workingTree = true;
   assert.deepEqual(await m.prepare({ task: draft.text }), { state: "not_sent", reason: "preparation" });
@@ -1160,6 +1182,9 @@ function assertCliRefused(reply) {
   assert.deepEqual(JSON.parse(readFileSync(config, "utf8")), defaults);
   const status = await m.status({});
   assert.equal(status.phase, "ready", JSON.stringify(status));
+  assert.equal(status.steps.find(step => step.stage === "plan").tier, "M");
+  const report = await m.rpc("runReport", { threadId, runId: status.runId });
+  assert.deepEqual(report.analytics.acceptance.slice(2).map(row => row.label), ["Ревью плана", "Ревью патча"]);
   assert.equal(status.report.structureOnly, true);
   assert.equal(status.report.projectApplied, undefined);
   assert.ok(!JSON.stringify(status).includes(config));
@@ -1185,12 +1210,57 @@ function assertCliRefused(reply) {
 }
 
 {
+  const saved = readFileSync(scenarioPath);
+  try {
+    const scenario = JSON.parse(saved);
+    const config = JSON.parse(spawnSync(FLOW, ["config"], { env: cliEnv, encoding: "utf8" }).stdout);
+    config.roles.extra_review = { provider: "fixture", model: "model-extra-review", thinking: "high" };
+    const custom = join(storageRoot, "tiered.json");
+    writeFileSync(custom, JSON.stringify(config), { mode: 0o600 });
+    const m = host({ profile: custom, patchOnly: true });
+    isolatedCheckout(m);
+    m.hook(launchRealRun);
+    for (const tier of ["S", "L"]) {
+      scenario.explore.tier = tier;
+      if (tier === "L") {
+        scenario._after_repair = { code: scenario.code, tests: scenario.tests, review: scenario.review, extra_review: scenario.review };
+        scenario.code = { status: "ok", files: [{ path: "slug.py", text: CODE + "# debug\n" }] };
+        scenario.tests = { status: "ok", files: [{ path: "tests/test_slug.py", text: TESTS + "# debug\n" }] };
+        scenario.review = { status: "reject", reason: "remove debug code", repair_paths: ["slug.py"] };
+        scenario.extra_review = { status: "reject", reason: "clean tests", repair_paths: ["tests/test_slug.py"] };
+      }
+      writeFileSync(scenarioPath, JSON.stringify(scenario));
+      const runId = randomUUID();
+      const request = { threadId, projectId, requestId: runId, text: "Исправь slugify", attachments: [], patchOnly: true };
+      assert.equal(await m.rpc("submit", request), "submitted");
+      const status = await m.status({});
+      assert.equal(status.phase, "ready", JSON.stringify(status));
+      const { analytics, candidateAttempt } = await m.rpc("runReport", { threadId, runId });
+      const labels = tier === "S" ? ["Ревью патча"] : ["Ревью плана", "Ревью патча", "Дополнительное ревью патча"];
+      assert.deepEqual(analytics.acceptance.slice(2).map(row => row.label), labels);
+      assert.equal(candidateAttempt, tier === "S" ? 1 : 2);
+      if (tier === "L") {
+        assert.equal(analytics.metrics.find(item => item.label === "Переделки").value, "1");
+        assert.ok(analytics.notes.some(note => note.includes("патч вернули после ревью (1)")));
+        const journal = join(m.storage, "runs", runId, "out", "journal.jsonl");
+        const rows = readFileSync(journal, "utf8").trim().split("\n").map(JSON.parse);
+        const missing = rows.filter(row => row.stage !== "extra_review" || row.candidate_attempt !== candidateAttempt);
+        writeFileSync(journal, missing.map(row => JSON.stringify(row)).join("\n") + "\n");
+        assert.equal((await m.status({})).phase, "unknown");
+        assert.deepEqual(await m.rpc("downloadPatch", { threadId, runId }), { state: "not_sent", reason: "result_unavailable" });
+      }
+    }
+  } finally { writeFileSync(scenarioPath, saved); }
+  console.log("PASS BB/reviews: S and L show only required approvals and count a shared repair once");
+}
+
+{
   function fakeCli(name, flag) {
     const path = join(bin, name);
     writeFileSync(path, `#!/bin/sh
 test "$2" = --help || exit 1
 case "$1" in
-  run) echo 'usage: sdlc run [--quiet] [--auto [--worktree] [${flag}]] [--bundle PATH] [--patch-only]' ;;
+  run) echo 'usage: sdlc run [--quiet] [--auto [--committed | --worktree] [${flag}]] [--bundle PATH] [--patch-only]' ;;
   amend) echo 'usage: sdlc amend --file FILE' ;;
   *) exit 1 ;;
 esac
@@ -1227,6 +1297,7 @@ esac
       const patch = !!(mode.patchOnly || mode.patchOnce);
       assert.deepEqual(argv.filter(arg => arg === "--auto" || arg === "--docs" || arg.startsWith("--prepared")), ["--auto", "--docs"]);
       assert.equal(argv.includes("--worktree"), workingTree);
+      assert.equal(argv.includes("--committed"), !workingTree);
       assert.equal(argv.includes("--patch-only"), patch);
       assert.ok(argv.some(arg => arg.startsWith("--bundle=")));
       const out = join(m.storage, "runs", request.requestId, "out");
@@ -1313,8 +1384,8 @@ esac
       assert.equal(state.report.projectApplied, true);
       assert.equal(state.report.structureOnly, true);
       const stages = state.steps.map(step => step.stage);
-      for (const stage of ["code", "checks", "replay", "mini_review", "review"]) assert.ok(stages.includes(stage), stage);
-      assert.ok(!stages.includes("tests"));
+      for (const stage of ["plan_review", "code", "checks", "replay", "review"]) assert.ok(stages.includes(stage), stage);
+      for (const stage of ["tests", "mini_review", "extra_review"]) assert.ok(!stages.includes(stage), stage);
       if (pages === guide) {
         const write = (wave, writer, writers) => ({ phase: "write", wave, waves: 2, writer, writers });
         assert.deepEqual(state.steps.filter(step => step.stage === "code").map(step => step.docs), [
@@ -1325,7 +1396,7 @@ esac
       assert.equal(readFileSync(join(folder, "slug.py"), "utf8"), SOURCE);
     }
   } finally { writeFileSync(scenarioPath, savedScenario); }
-  console.log("PASS BB/docs · Одна страница и две волны с навигацией прошли проверки и оба ревью. Исходник не изменился");
+  console.log("PASS BB/docs · Одна страница и две волны с навигацией прошли проверки, ревью плана и патча. Исходник не изменился");
 }
 
 const patchOnceCases = [["start", false], ["submit", false], ["submit", true]];
@@ -3344,6 +3415,7 @@ async function waitUntil(predicate, description) {
     [stoppedViews.docs_plan, /План документации.*число волн/],
     [stoppedViews.docs_incomplete, /не все страницы документации/],
     [stoppedViews.docs_draft, /Черновик документации.*проверку текста/],
+    [stoppedViews.repair_unchanged, /Автор вернул файлы без изменений.*истории этапов/],
     [stoppedViews.repair_private_context, /Советнику по RED.*приватные.*Добавьте условия в задачу.*без открытого вопроса/],
     [stoppedViews.repair_reviewer_missing, /после RED.*ревьюер.*Назначьте openai-codex\/gpt-6\.3-astra.*mini_review или review.*заново/],
   ]) {

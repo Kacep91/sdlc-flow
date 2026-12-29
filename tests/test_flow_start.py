@@ -120,6 +120,29 @@ class FlowStartTest(unittest.TestCase):
         for text in (result.stderr, (out / "journal.jsonl").read_text(), (out / "timing.jsonl").read_text()):
             self.assertNotIn(flow.SENTINEL, text)
 
+    def test_run_auto_accepts_plain_folder_but_explicit_head_and_damaged_git_do_not(self):
+        project = self.tmp / "plain"
+        project.mkdir()
+        (project / "slug.py").write_text(flow.SOURCE)
+        config = self.repo.config(flow.base_config(automatic={"roots": ["."]},
+                                  checks=[{"argv": ["sdlc", "structure"], "red_exit_codes": [1]}]))
+        task = self.repo.private("task.txt", TASK)
+        self.repo.scenario(self.scenario)
+        out = self.tmp / "auto"
+        cmd = [flow.FLOW, "run", "--auto", "--repo", project, "--task", task, "--config", config, "--patch-only"]
+        options = dict(cwd=self.cwd, env=self.env, text=True, capture_output=True, timeout=30)
+        result = subprocess.run([*cmd, "--out", out], **options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_replay(out / "result.patch", {"slug.py": flow.SOURCE.encode()})
+        self.assertEqual(files(project), {"slug.py": flow.SOURCE.encode()})
+        self.assertNotEqual(self.start(project, "--committed").returncode, 0)
+        result = subprocess.run([*cmd, "--committed", "--out", self.tmp / "head"], **options)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.repo.calls(), [])
+        (project / ".git").write_text("broken")
+        self.assertNotEqual(self.start(project).returncode, 0)
+        self.assertEqual(self.repo.calls(), [])
+
     def test_task_file_uses_dirty_and_untracked_files_unless_committed(self):
         project = self.repo.repo
         dirty = {"slug.py": (flow.SOURCE + "# local edit\n").encode(), TEST_PATH: b"# untracked\n"}
@@ -169,7 +192,7 @@ class FlowStartTest(unittest.TestCase):
         self.assertEqual(retry.returncode, 0, retry.stderr)
         self.assert_replay(new / "result.patch", {"slug.py": flow.SOURCE.encode()})
         calls = [call["request"] for call in self.repo.calls()]
-        self.assertCountEqual([call["role"] for call in calls], flow.ROLES)
+        self.assertCountEqual([call["role"] for call in calls], [role for role in flow.ROLES if role != "mini_review"])
         self.assertEqual(calls[0]["role"], "explore")
         response = {"id": pending["id"], "question": question, "choices": [], "response": {"text": answer}}
         self.assertEqual(calls[0]["package"].get("question_response"), response)

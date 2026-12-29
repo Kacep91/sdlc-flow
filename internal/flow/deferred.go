@@ -48,6 +48,8 @@ type deferredQuestion struct {
 	decisions             []object
 }
 
+func isFlowRole(role string) bool { return role == "extra_review" || slices.Contains(roles, role) }
+
 func deferredHash(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
 
 func deferredBinding(record object, decisions []object) string {
@@ -58,7 +60,7 @@ func (w *workflow) writeRunFinish(row object) error {
 	d, q := w.directory, w.question
 	if w.deferred == nil || row["status"] != "stopped" || row["reason_code"] != "question_wait_disabled" ||
 		q == nil || !hasText(q.question.text) || !q.opened.IsZero() || q.revision != 1 || w.revision != 1 || q.amendmentID != "" ||
-		!slices.Contains(roles, q.stage) || len(w.decisions) >= deferredLimit {
+		!isFlowRole(q.stage) || len(w.decisions) >= deferredLimit {
 		return d.durableRow(row, nil)
 	}
 	// Уточнения не переносятся в новый запуск, даже если на момент остановки их еще разбирали
@@ -110,7 +112,7 @@ func (d *runDirectory) deferredHistory() ([]object, error) {
 	for _, item := range items {
 		entry, err := fields(item, "id stage revision question choices response", "decision")
 		revision, _ := integer(entry["revision"])
-		if err != nil || revision != 1 || !amendmentID.MatchString(str(entry["id"])) || !slices.Contains(roles, str(entry["stage"])) {
+		if err != nil || revision != 1 || !amendmentID.MatchString(str(entry["id"])) || !isFlowRole(str(entry["stage"])) {
 			return nil, invalidDeferred
 		}
 		question, err := parseQuestion(object{"status": "question", "question": entry["question"], "choices": entry["choices"]})
@@ -189,7 +191,7 @@ func (d *runDirectory) deferred() (deferredQuestion, error) {
 	q.deadline, _ = integer(record["deadline_ms"])
 	revision, _ := integer(record["revision"])
 	attempt := str(record["attempt_id"])
-	if !amendmentID.MatchString(q.ID) || !headID.MatchString(q.Head) || !slices.Contains(roles, q.Stage) ||
+	if !amendmentID.MatchString(q.ID) || !headID.MatchString(q.Head) || !isFlowRole(q.Stage) ||
 		revision != 1 || !strings.HasPrefix(attempt, "r1:") || len(attempt) <= 3 || len(q.taskHash) != 64 || len(q.profileHash) != 64 {
 		return q, invalidDeferred
 	}

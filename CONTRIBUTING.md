@@ -8,10 +8,10 @@
 |---|---|
 | Команды и вывод в терминале | [Разбор аргументов](internal/flow/cli.go), [запуск из папки](internal/flow/start.go), [ход работы](internal/flow/terminal.go) |
 | Профили | [Встроенный профиль](configs/defaults.json), [загрузка](internal/flow/profile.go), [проверка полей](internal/flow/config.go) |
-| Выбор файлов | [Поиск](internal/flow/discovery.go), [сравнение путей](internal/projectpath/path.go), [рабочая папка](internal/flow/worktree.go), [снимок Git](internal/flow/snapshot.go) |
-| Порядок этапов | [Оркестратор](internal/flow/workflow.go) и [журнал запуска](internal/flow/journal.go) |
+| Выбор файлов | [Поиск](internal/flow/discovery.go), [сравнение путей](internal/projectpath/path.go), [рабочая папка](internal/flow/worktree.go), [папка без Git](internal/flow/plain_folder.go), [снимок Git](internal/flow/snapshot.go) |
+| Порядок этапов | [Оркестратор](internal/flow/workflow.go), [уровни S, M, L и доработки](internal/flow/review.go), [журнал запуска](internal/flow/journal.go) |
 | Инструкции моделей | [Поиск файлов](internal/prompts/discovery.go), [основные роли](internal/prompts/roles.go) и [режим документации](internal/prompts/docs.go) |
-| Вызовы моделей | [Запросы и ответы](internal/flow/roles.go), [выбор маршрута](internal/flow/routing.go) |
+| Вызовы моделей | [Запросы и ответы](internal/flow/roles.go), [выбор маршрута](internal/flow/routing.go), [Claude Code](internal/flow/claude.go) |
 | Документацию по коду | [Волны](internal/flow/docs_pipeline.go), [ссылки](internal/markdown/links.go), [оглавления](internal/markdown/navigation.go), [проверка страниц](internal/flow/docs_check.go) |
 | Продолжение после ответа в CI | [Команды CI](internal/flow/ci.go), [уведомления](internal/flow/ci_channels.go), [отложенный вопрос](internal/flow/deferred.go), [сохраненные ответы](internal/flow/checkpoint.go) |
 | Проверки и применение патча | [Пробный запуск](internal/flow/preflight.go), [песочница](internal/flow/process.go), [запись в проект](internal/flow/apply.go) |
@@ -20,7 +20,7 @@
 ## Как проверить изменения
 
 Для сборки нужны macOS, Go 1.27.1 или новее с включенным cgo и компилятор C.
-Тесты на Go вызывают `/usr/bin/git` и ищут `node` в `PATH`. Запускайте команды из корня проекта.
+Тесты используют `/usr/bin/git`, `/usr/bin/diff` и `/usr/bin/patch`, а также ищут `node` в `PATH`. Запускайте команды из корня проекта.
 
 ```sh
 go vet ./...
@@ -46,10 +46,10 @@ go test ./internal/flow -run '^TestDocsSchedule$'
 go build -o ./sdlc . && FLOW_BIN="$PWD/sdlc" python3 -B -m unittest discover -v
 ```
 
-Чтобы проверить только [волны документации](tests/test_flow_doc_waves.py), передайте имя модуля с префиксом `tests.`. [Демо](examples/demo.py) использует [те же заглушки](tests/test_flow_autonomy.py).
+Можно отдельно проверить [уровни ревью и две волны исправлений](tests/test_flow_tiers.py), [запуск в обычной папке](tests/test_flow_start.py) и [волны документации](tests/test_flow_doc_waves.py). [Демо](examples/demo.py) использует [те же заглушки](tests/test_flow_autonomy.py).
 
 ```sh
-FLOW_BIN="$PWD/sdlc" python3 -B -m unittest -v tests.test_flow_doc_waves
+FLOW_BIN="$PWD/sdlc" python3 -B -m unittest -v tests.test_flow_tiers tests.test_flow_start tests.test_flow_doc_waves
 python3 -B examples/demo.py ./sdlc
 python3 -B examples/demo.py ./sdlc --docs
 ```

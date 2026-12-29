@@ -163,7 +163,7 @@ func (t *terminal) preview(c *config, paths int) {
 	}
 	t.describeChecks(c)
 	fmt.Fprintln(t.out, t.paint("1", "Модели по ролям"))
-	for _, role := range roles {
+	for _, role := range c.roleNames() {
 		if c.docs && role == "tests" {
 			continue
 		}
@@ -171,7 +171,7 @@ func (t *terminal) preview(c *config, paths int) {
 		if !reportPiModel(model) {
 			model = "имя скрыто"
 		}
-		fmt.Fprintf(t.out, "  %s · %s\n", c.stageTitle(role), model)
+		fmt.Fprintf(t.out, "  %s · %s · %s\n", c.stageTitle(role), model, str(c.roles[role]["thinking"]))
 	}
 	fmt.Fprintln(t.out, "В этом режиме SDLC не вызывает модели, не запускает проверки и не меняет проект")
 }
@@ -179,11 +179,14 @@ func (t *terminal) preview(c *config, paths int) {
 var stageTitles = map[string]string{
 	"explore": "Поиск файлов", "plan": "План", "plan_review": "Ревью плана",
 	"code": "Код", "tests": "Тесты", "check": "Проверки", "replay": "Проверка патча",
-	"mini_review": "Первое ревью", "review": "Итоговое ревью",
+	"mini_review": "Первое ревью", "review": "Итоговое ревью", "extra_review": "Дополнительное ревью (L)",
 	"publish": "Сохранение патча", "apply": "Применение изменений", "amend_analysis": "Разбор уточнения",
 }
 
 func (c *config) stageTitle(stage string) string {
+	if c.tiered() && stage == "plan_review" {
+		return "Ревью плана (M/L)"
+	}
 	if c.docs && stage == "code" {
 		return "Автор документации"
 	}
@@ -191,7 +194,7 @@ func (c *config) stageTitle(stage string) string {
 }
 
 type stageEvent struct {
-	stage, reason, docTitle            string
+	stage, reason, docTitle, tier      string
 	start, repair, retry, continuation bool
 	paired, resumed                    bool
 	candidate                          int
@@ -247,7 +250,11 @@ func publicStage(row object) stageEvent {
 	if stage == "run" && row["deferred_sha256"] != nil {
 		reason = "Вопрос сохранен в needs-input.json. Ответьте и повторите запуск с --retry-from в течение 24 часов"
 	}
-	return stageEvent{stage: stage, start: row["event"] == "started", candidate: attempt,
+	tier := str(row["tier"])
+	if tier != "S" && tier != "M" && tier != "L" {
+		tier = ""
+	}
+	return stageEvent{stage: stage, tier: tier, start: row["event"] == "started", candidate: attempt,
 		repair: row["repair"] == true, retry: row["start_retry"] == true, continuation: row["continuation_of"] != nil,
 		resumed: row["resumed"] == true, reason: reason, docTitle: documentationStageTitle(row)}
 }
@@ -372,6 +379,9 @@ func (t *terminal) watch(d *runJournal, c *config, base time.Time) func() {
 				case e.stage == "check":
 					title += fmt.Sprintf(" · попытка %d", max(1, e.candidate))
 				case e.stage == "plan":
+					if e.tier != "" {
+						title += " · " + e.tier
+					}
 					plans++
 					if plans > 1 {
 						title += fmt.Sprintf(" · попытка %d", plans)
@@ -575,10 +585,12 @@ func stageFailure(code, kind string) string {
 		return "План не прошёл ревью. Уточните требования к результату"
 	case "repair_limit":
 		return "Попытки исправления закончились. Посмотрите результаты проверок в папке запуска"
+	case "repair_unchanged":
+		return "Автор вернул файлы без изменений. Проверьте причину отказа в журнале запуска"
 	case "repair_unresolved", "mini_reject":
 		return "Не удалось выбрать допустимое исправление. Уточните, какие файлы можно менять"
 	case "repair_reviewer_missing":
-		return "В профиле для mini_review или review укажите провайдера openai-codex и модель gpt-6.3-astra. Затем запустите задачу заново"
+		return "Назначьте openai-codex/gpt-6.3-astra с уровнем medium на роль review. В старом профиле подойдёт mini_review или review. Запустите задачу заново"
 	case "repair_private_context":
 		return "Автоматическое исправление остановлено. Добавьте в задачу ответы на открытые вопросы и новые требования, затем запустите ее заново"
 	case "review_reject":
@@ -593,9 +605,18 @@ func stageFailure(code, kind string) string {
 		return "Нужно уточнение. Дополните задачу или повторите запуск в терминале без --quiet"
 	case piProcess:
 		return "Не удалось получить ответ от Pi. Убедитесь, что pi есть в PATH. Проверьте авторизацию и timeout"
+	case "claude_subscription_required":
+		return "Для ревью нужен вход в Claude Code по подписке Claude"
+	case "claude_process":
+		return "Не удалось получить ответ от Claude Code. Проверьте доступность claude и модели из профиля"
+	case "claude_event_protocol", "claude_image_attestation", "claude_usage_credits_enabled":
+		return "Claude Code не подтвердил условия запуска. Проверьте модель, версию CLI и условия подписки"
 	case routesUnavailable, quotaExhausted:
 		return "Модели из профиля недоступны. Проверьте авторизацию и лимиты подписки"
 	case piEventProtocol, piAssistantResponse, piRoleSchema:
+		if kind == "thinking" {
+			return "Pi не подтвердил заданный уровень thinking. Проверьте возможности модели и профиль"
+		}
 		if kind == "length" {
 			return "Ответ модели оборвался из-за ограничения длины. Сузьте задачу или разделите ее на части"
 		}

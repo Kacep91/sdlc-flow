@@ -187,7 +187,7 @@ func (w *workflow) prepareImageReader() error {
 		}
 		w.imageModels = models
 	}
-	if w.config.subscriptionRoutes {
+	if w.config.routed() {
 		for _, candidate := range w.config.routesFor("explore") {
 			if w.supportsImages(candidate) {
 				return nil

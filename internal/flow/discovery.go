@@ -297,7 +297,7 @@ func withinAutomaticRoots(name string, policy *automaticPolicy) bool {
 	})
 }
 
-func parseDiscovery(raw object, subAuto bool) (string, any, error) {
+func parseDiscovery(raw object) (string, any, error) {
 	keys := map[string]string{"search": "queries", "read": "paths", "ok": "findings read code tests"}[str(raw["status"])]
 	if keys == "" {
 		return "", nil, errors.New("invalid explorer action")
@@ -494,7 +494,12 @@ func (w *workflow) discover(first *discoveryStart) (object, error) {
 				return nil, w.stopFor("discovery_scope", "project selection refused")
 			}
 			c.frozen = &frozenSnapshot{head: t.head, files: files}
-			return object{"findings": answer["findings"]}, nil
+			findings := object{"findings": answer["findings"]}
+			if c.tiered() {
+				w.sharedInputs = pathSet(answer["read"].([]string))
+				findings["tier"] = answer["tier"]
+			}
+			return findings, nil
 		}
 		if requests == 0 || budget <= 0 || action == "" {
 			break
@@ -584,10 +589,10 @@ func (w *workflow) discover(first *discoveryStart) (object, error) {
 
 func (t *headTree) readContext(paths []string, allowed, seen stringSet, remaining *int) ([]object, error) {
 	c := t.w.config
-	files := []object{}
 	if len(paths) > c.fileLimit {
 		return nil, errSnapshotLimit
 	}
+	var pending []string
 	for _, name := range paths {
 		if !allowed[name] || (!seen[name] && len(seen) >= c.fileLimit) {
 			return nil, stopped("explorer read refused")
@@ -596,8 +601,17 @@ func (t *headTree) readContext(paths []string, allowed, seen stringSet, remainin
 			continue
 		}
 		seen[name] = true
-		entry, err := t.lookup(name)
-		if err != nil || !entry.regular() {
+		pending = append(pending, name)
+	}
+	if t.folder == nil && len(pending) > 1 {
+		if err := t.prefetchBlobs(pending, *remaining, min(c.automatic.fileBytes, c.outputLimit)); err != nil {
+			return nil, err
+		}
+	}
+	files := make([]object, 0, len(pending))
+	for _, name := range pending {
+		entry, err := t.lookupInput(name)
+		if err != nil {
 			return nil, errSnapshotPaths
 		}
 		file, err := t.readBlob(entry, min(c.automatic.fileBytes, *remaining))
