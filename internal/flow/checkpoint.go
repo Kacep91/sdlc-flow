@@ -314,14 +314,8 @@ func (w *workflow) saveCheckpoint(d *runDirectory) (string, error) {
 	}
 	used, cooldown := object{}, object{}
 	if w.routeState != nil {
-		for reservation, models := range w.routeState.used {
-			for model := range models {
-				list, _ := used[reservation.lane].([]string)
-				used[reservation.lane] = append(list, model)
-			}
-		}
-		for _, models := range used {
-			slices.Sort(models.([]string))
+		for lane, models := range w.routeState.used {
+			used[lane] = slices.Sorted(maps.Keys(models))
 		}
 		resets, err := d.readWithMode(routeCooldownName, 1024, 0600)
 		if err != nil || !validCooldown(resets) {
@@ -431,17 +425,14 @@ func (s *routeState) restore(c *config, used object) bool {
 		if !ok || len(models) == 0 || len(pathSet(models)) != len(models) {
 			return false
 		}
+		routes := c.routesFor(lane)
 		for _, model := range models {
-			routes := c.routesFor(lane)
-			i := slices.IndexFunc(routes, func(r modelRoute) bool { return r.physical() == model })
-			if i < 0 {
+			if !slices.ContainsFunc(routes, func(r modelRoute) bool {
+				return r.physical() == model && c.routeAllowed(lane, r)
+			}) {
 				return false
 			}
-			reservation, allowed := c.reservation(lane, routes[i])
-			if !allowed || s.claim(c.routeMatrix, reservation, routes[i]) != "" {
-				return false
-			}
-			s.complete(reservation, routes[i], true)
+			s.remember(lane, model)
 		}
 	}
 	return true
@@ -455,7 +446,7 @@ func (w *workflow) checkpointResult(entry object, routes *routeState, paths []st
 		return roleResult{}, invalidCheckpoint
 	}
 	if w.config.routed() {
-		if !slices.Contains(w.config.routesFor(stage), route) || !routes.used[routeReservation{stage, stage}][route.physical()] {
+		if !slices.Contains(w.config.routesFor(stage), route) || !routes.used[stage][route.physical()] {
 			return roleResult{}, invalidCheckpoint
 		}
 	} else if route != routeOf(w.config.roles[stage]) {

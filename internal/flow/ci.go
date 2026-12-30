@@ -119,6 +119,10 @@ func ciCLI(ctx context.Context, args []string) int {
 	if !ok {
 		return fail("Проверьте параметры команды в sdlc ci --help")
 	}
+	if linuxPatchOnly && opts.command == "notify" {
+		return fail("На Linux ответ сохраняется локально через sdlc ci answer")
+	}
+	localCollect := linuxPatchOnly && opts.command == "collect"
 	out, err := startPath(opts.out)
 	if err != nil {
 		return fail("Проверьте путь в --out")
@@ -135,6 +139,12 @@ func ciCLI(ctx context.Context, args []string) int {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if localCollect {
+			// Проверка статуса не должна восстанавливать состояние прерванного повтора
+			if exists, err := d.exists(deferredClaimName); err != nil || exists {
+				return unclearDeferred
+			}
+		}
 		var err error
 		q, err = d.deferred()
 		if err != nil {
@@ -146,6 +156,10 @@ func ciCLI(ctx context.Context, args []string) int {
 		}
 		answered = answer != nil
 		switch {
+		case localCollect:
+			if exists, err := d.exists(ciNoticeName); err != nil || exists {
+				return ciError("На Linux sdlc ci collect проверяет только локальные ответы в OUT без .ci-notice.json")
+			}
 		case opts.command == "notify":
 			return d.notifyCI(ctx, q, opts.channel, answered)
 		case opts.command == "collect" && !answered:

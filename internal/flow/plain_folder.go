@@ -124,7 +124,7 @@ func plainRules(dir *os.File, parent string, rules []ignoreRule) ([]ignoreRule, 
 	if err != nil || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
 		return nil, errors.New("cannot read folder ignore rules")
 	}
-	sensitive, err := syscall.Fpathconf(int(dir.Fd()), caseSensitiveVolume)
+	sensitive, err := folderCaseSensitivity(dir)
 	if err != nil {
 		return nil, err
 	}

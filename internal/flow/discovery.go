@@ -327,6 +327,40 @@ const discoveryRequests = 6
 
 var documentationIndexes = []string{"docs/index.md", "ai-docs/index.md", ".memory-bank/index.md"}
 
+func (t *headTree) newDiscoveryWrites(scope discoveryScope, allowed stringSet) ([]string, error) {
+	c := t.w.config
+	if t.folder != nil || c.docs || t.w.bundle != nil {
+		return nil, nil
+	}
+	p := c.automatic
+	if len(scope.code)+len(scope.tests) > p.index {
+		return nil, errSnapshotLimit
+	}
+	var missing []string
+	for _, group := range []stringSet{scope.code, scope.tests} {
+		for name := range group {
+			if allowed[name] || !automaticPath(name, p, false) || !safeAutomaticText([]byte(name), p) ||
+				len(p.roots) > 0 && !withinAutomaticRoots(name, p) ||
+				slices.ContainsFunc(strings.Split(name, "/"), func(part string) bool { return strings.HasPrefix(part, ".") }) {
+				continue
+			}
+			// Путь вне списка чтения не обязательно новый: это может быть ссылка или большой файл
+			entry, err := t.lookup(name)
+			if errors.Is(err, errSnapshotPaths) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if entry.mode == "" {
+				missing = append(missing, name)
+			}
+		}
+	}
+	slices.Sort(missing)
+	return missing, nil
+}
+
 func (w *workflow) firstDiscoveryPack() (object, []discoveryEntry, error) {
 	t, c := w.autoTree, w.config
 	p := c.automatic
@@ -360,20 +394,20 @@ func (w *workflow) firstDiscoveryPack() (object, []discoveryEntry, error) {
 		if len(p.roots) > 0 && !withinAutomaticRoots(entry.path, p) || !safeAutomaticText([]byte(entry.path), p) {
 			continue
 		}
-		if c.docs {
-			if c.raw["input_paths"] != nil && !scope.reads[entry.path] {
+		if c.docs && c.raw["input_paths"] != nil && !scope.reads[entry.path] {
+			continue
+		}
+		// Профиль может разрешить создать файл, которого еще нет в снимке
+		if entry.size < 0 {
+			file, err := tree.lookup(entry.path)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !file.regular() {
 				continue
 			}
-			// Явный путь профиля может указывать на еще не созданную страницу
-			if entry.size < 0 {
-				file, err := tree.lookup(entry.path)
-				if err != nil {
-					return nil, nil, err
-				}
-				if !file.regular() {
-					continue
-				}
-			}
+		}
+		if c.docs {
 			w.docTargets[entry.path] = true
 			if entry.size > p.fileBytes {
 				continue
@@ -412,6 +446,13 @@ func (w *workflow) firstDiscoveryPack() (object, []discoveryEntry, error) {
 	if len(p.roots) > 0 {
 		pack["roots"] = p.roots
 	}
+	newWrites, err := tree.newDiscoveryWrites(scope, allowed)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(newWrites) != 0 {
+		pack["new_write_paths"] = newWrites
+	}
 	pack["history"] = []object{}
 	pack["remaining_requests"] = p.maxRequests
 	return pack, entries, nil
@@ -447,11 +488,14 @@ func (w *workflow) discover(first *discoveryStart) (object, error) {
 	p := c.automatic
 	pack, entries, budget := first.pack, first.entries, first.budget
 	allowed := w.available
+	newWrites, _ := pack["new_write_paths"].([]string)
+	missingWrites := pathSet(newWrites)
 	local := *w
 	treeCopy := *t
 	treeCopy.w = &local
 	tree := &treeCopy
 	seen := stringSet{}
+	reportedMissing := stringSet{}
 	remaining := min(c.inputLimit, p.searchBytes)
 	var scanned map[string][]byte
 	searched := stringSet{}
@@ -511,13 +555,38 @@ func (w *workflow) discover(first *discoveryStart) (object, error) {
 		response := object{"request": answer}
 		switch action {
 		case "read":
-			files, err := tree.readContext(answer["paths"].([]string), allowed, seen, &remaining)
+			paths := answer["paths"].([]string)
+			if len(paths) > c.fileLimit {
+				cancel()
+				return nil, w.stopFor("discovery_scope", "explorer read refused")
+			}
+			var missing []string
+			if len(missingWrites) > 0 {
+				paths = slices.DeleteFunc(slices.Clone(paths), func(name string) bool {
+					if missingWrites[name] {
+						missing = append(missing, name)
+						return true
+					}
+					return false
+				})
+			}
+			files, err := tree.readContext(paths, allowed, seen, &remaining)
 			if err != nil {
 				cancel()
 				return nil, w.stopFor("discovery_scope", "explorer read refused")
 			}
 			response["files"] = files
-			if len(files) == 0 || len(seen) == len(allowed) {
+			progress := len(files) > 0
+			if len(missing) > 0 {
+				response["missing_write_paths"] = missing
+				for _, name := range missing {
+					if !reportedMissing[name] {
+						reportedMissing[name] = true
+						progress = true
+					}
+				}
+			}
+			if !progress || len(seen) == len(allowed) {
 				requests = 0
 			}
 		case "search":

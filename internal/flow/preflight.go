@@ -122,6 +122,9 @@ func probeFixture(checkArgv []string, probe *checkProbe) (sourceFiles, bool) {
 }
 
 func (w *workflow) preflightChecks(parent string) (issue string, err error) {
+	if linuxPatchOnly {
+		return "", errors.Join(checkLinuxProfile(w.config), w.ctx.Err())
+	}
 	root, err := os.MkdirTemp(parent, ".sdlc-preflight-")
 	if err != nil {
 		return "", err

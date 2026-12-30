@@ -64,6 +64,9 @@ func TestDocsModeSelection(t *testing.T) {
 }
 
 func TestDocsModeFolderAndHints(t *testing.T) {
+	if linuxPatchOnly {
+		t.Skip("plain folder case rules are unsupported on Linux")
+	}
 	w := folderWorkflow(t)
 	for _, name := range []string{"a.go", "z.md", "docs/index.md", "ai-docs/index.md", ".memory-bank/index.md",
 		".memory-bank/excluded.md", ".memory-bank/ignored.md", ".memory-bank/config.json", ".private/notes.md"} {
@@ -259,6 +262,7 @@ func TestDocsModeChecksAndRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.directory, w.revision = terminalJournal(t), 1
+	w.out = w.directory.dir.Name()
 	lease, err := w.directory.lease()
 	if err != nil {
 		t.Fatal(err)

@@ -19,7 +19,9 @@
 
 ## Как проверить изменения
 
-Для сборки нужны macOS, Go 1.27.1 или новее с включенным cgo и компилятор C.
+### macOS
+
+Для полной проверки нужны Go 1.27.1 или новее с включенным cgo и компилятор C.
 Тесты используют `/usr/bin/git`, `/usr/bin/diff` и `/usr/bin/patch`, а также ищут `node` в `PATH`. Запускайте команды из корня проекта.
 
 ```sh
@@ -33,7 +35,7 @@ go test -race -count=1 ./...
 go test ./internal/flow -run '^TestDocsSchedule$'
 ```
 
-### Сквозные тесты и демо
+#### Сквозные тесты и демо
 
 Тесты в `tests/` создают временные проекты и подменяют `pi` и `claude` заглушками. Доступ к моделям не нужен.
 
@@ -53,3 +55,19 @@ FLOW_BIN="$PWD/sdlc" python3 -B -m unittest -v tests.test_flow_tiers tests.test_
 python3 -B examples/demo.py ./sdlc
 python3 -B examples/demo.py ./sdlc --docs
 ```
+
+### Linux amd64
+
+Из корня исходников соберите бинарник с Go 1.27.1 или новее. Команда подходит и для кросс-сборки, но проверка запуска требует Linux amd64:
+
+```sh
+GOTOOLCHAIN=local GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -mod=readonly -o ./sdlc-linux .
+```
+
+На Linux amd64 с Git и Python 3 запустите проверки с заглушкой Pi:
+
+```sh
+FLOW_BIN="$PWD/sdlc-linux" python3 -B -m unittest -v tests.test_oss_ci tests.test_oss_linux
+```
+
+Этот набор проверяет [патч из `HEAD` и границы режима Linux](docs/guide.md#первый-запуск-на-linux-amd64). Он не заменяет проверки macOS, где есть песочница внешних команд, режим документации и запись в проект. Локальный прогон CLI также не заменяет запуск шаблонов в GitHub Actions или GitLab CI.

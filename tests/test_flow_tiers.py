@@ -68,6 +68,198 @@ class TieredReviewTest(unittest.TestCase):
                 if tier == "L":
                     self.assertEqual(package, requests(self.repo, "extra_review")[0]["package"])
 
+    def test_same_model_for_both_writers_and_patch_reviewers(self):
+        self.scenario["explore"]["tier"] = "L"
+        self.scenario["extra_review"] = APPROVE
+        profile = flow.base_config(automatic={"roots": ["."]},
+                                   checks=[{"argv": ["sdlc", "structure"], "red_exit_codes": [1]}])
+        roles = profile["roles"]
+        del roles["mini_review"]
+        for role in ("tests", "review", "extra_review"):
+            roles[role] = roles["code"]
+        self.assertCountEqual(self.launch("same", "--config", self.repo.config(profile)), roles)
+        for call in self.repo.calls():
+            role = call["request"]["role"]
+            self.assertEqual(target(call)[1], roles[role]["model"], role)
+
+    def test_same_model_for_plan_and_plan_review_still_runs_each_role(self):
+        profile = flow.base_config(automatic={"roots": ["."]},
+                                   checks=[{"argv": ["sdlc", "structure"], "red_exit_codes": [1]}])
+        roles = profile["roles"]
+        del roles["mini_review"]
+        roles["extra_review"] = {"provider": "fixture", "model": "model-review", "thinking": "off"}
+        shared = {"provider": "fixture", "model": "model-code", "thinking": "off"}
+        roles["plan"], roles["plan_review"] = shared, dict(shared)
+        for tier in ("M", "L"):
+            with self.subTest(tier=tier):
+                self.scenario["explore"]["tier"] = tier
+                self.scenario["extra_review"] = APPROVE
+                expected = list(roles)
+                if tier == "M":
+                    expected.remove("extra_review")
+                calls = self.launch("same-plan-" + tier, "--config", self.repo.config(profile))
+                self.assertCountEqual(calls, expected)
+                for role in ("plan", "plan_review"):
+                    role_calls = [c for c in self.repo.calls() if c["request"]["role"] == role]
+                    self.assertEqual(len(role_calls), 1)
+                    self.assertEqual(target(role_calls[0]), ("fixture", "model-code", "off"))
+                if tier == "L":
+                    extra = [c for c in self.repo.calls() if c["request"]["role"] == "extra_review"]
+                    self.assertEqual(len(extra), 1)
+                    self.assertEqual(target(extra[0]), ("fixture", "model-review", "off"))
+                review = requests(self.repo, "plan_review")[0]["package"]
+                self.assertEqual(review["plan"]["acceptance"], self.scenario["plan"]["acceptance"])
+
+    def test_alias_same_physical_model_for_plan_and_plan_review_is_allowed(self):
+        profile = flow.base_config(automatic={"roots": ["."]},
+                                   checks=[{"argv": ["sdlc", "structure"], "red_exit_codes": [1]}])
+        roles = profile["roles"]
+        del roles["mini_review"]
+        roles["extra_review"] = {"provider": "fixture", "model": "model-review", "thinking": "off"}
+        roles["plan"] = {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "high"}
+        roles["plan_review"] = {"provider": "command-code", "model": "deepseek/deepseek-v4.1-flash", "thinking": "high"}
+        self.scenario["explore"]["tier"] = "M"
+        expected = list(roles)
+        expected.remove("extra_review")
+        self.assertCountEqual(self.launch("alias-plan", "--config", self.repo.config(profile)), expected)
+        for role in ("plan", "plan_review"):
+            role_calls = [c for c in self.repo.calls() if c["request"]["role"] == role]
+            self.assertEqual(len(role_calls), 1)
+        actual = {c["request"]["role"]: target(c) for c in self.repo.calls()
+                  if c["request"]["role"] in ("plan", "plan_review")}
+        self.assertEqual(actual, {
+            "plan": ("opencode-go", "deepseek-v4.1-flash", "high"),
+            "plan_review": ("command-code", "deepseek/deepseek-v4.1-flash", "high"),
+        })
+        self.assertEqual(requests(self.repo, "plan_review")[0]["package"]["plan"]["acceptance"],
+                         self.scenario["plan"]["acceptance"])
+
+    def test_shared_astra_red_repair_runs_separate_verdicts_on_m_and_l(self):
+        profile = flow.base_config(automatic={"roots": ["."]})
+        profile["checks"][0]["argv"][0] = "python3"
+        roles = profile["roles"]
+        del roles["mini_review"]
+        astra = {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"}
+        for role in ("code", "tests", "review", "extra_review"):
+            roles[role] = dict(astra)
+        for tier in ("M", "L"):
+            with self.subTest(tier=tier):
+                for path in self.repo.log.glob("count-*"):
+                    path.unlink()
+                self.scenario["explore"]["tier"] = tier
+                self.scenario["extra_review"] = APPROVE
+                self.scenario["code"] = [code(flow.UNFIXED_TEXT), code(flow.CODE_TEXT)]
+                self.scenario["red_advisor"] = {"author": "code", "repair_paths": ["slug.py"]}
+                calls = self.launch("astra-" + tier, "--config", self.repo.config(profile))
+                expected = ["explore", "plan", "plan_review", "code", "tests", "red_advisor", "code", "review"]
+                if tier == "L":
+                    expected.append("extra_review")
+                self.assertCountEqual(calls, expected)
+                for role in ("code", "tests", "review", "red_advisor"):
+                    self.assertIn(("openai-codex", "gpt-6.3-astra", "medium"),
+                                  [target(c) for c in self.repo.calls() if c["request"]["role"] == role], role)
+                if tier == "L":
+                    self.assertIn(("openai-codex", "gpt-6.3-astra", "medium"),
+                                  [target(c) for c in self.repo.calls() if c["request"]["role"] == "extra_review"])
+                self.assertEqual(requests(self.repo, "red_advisor")[0]["package"]["check"]["exit_code"], 4)
+                patch = (self.tmp / ("astra-" + tier) / "result.patch").read_text()
+                reviewers = ("review", "extra_review") if tier == "L" else ("review",)
+                for reviewer in reviewers:
+                    self.assertEqual(requests(self.repo, reviewer)[0]["package"]["patch"], patch)
+
+    def test_shared_model_rejection_still_blocks_publication(self):
+        profile = flow.base_config(automatic={"roots": ["."]})
+        profile["checks"][0]["argv"][0] = "python3"
+        roles = profile["roles"]
+        del roles["mini_review"]
+        astra = {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"}
+        for role in ("code", "tests", "review", "extra_review"):
+            roles[role] = dict(astra)
+        self.scenario["explore"]["tier"] = "L"
+        self.scenario["extra_review"] = {"status": "reject", "reason": "scope is unsafe"}
+        self.launch("shared-reject", "--config", self.repo.config(profile), expected=2)
+        self.assertEqual(flow.journal(self.tmp / "shared-reject")[-1]["reason_code"], "review_reject")
+        self.assertEqual(len(requests(self.repo, "code")), 1)
+        self.assertEqual(len(requests(self.repo, "review")), 1)
+        self.assertEqual(len(requests(self.repo, "extra_review")), 1)
+
+    def test_shared_fallback_model_after_quota_works_on_s_m_l(self):
+        profile = flow.base_config(automatic={"roots": ["."]})
+        profile["checks"][0]["argv"][0] = "python3"
+        roles = profile["roles"]
+        del roles["mini_review"]
+        roles["extra_review"] = {"provider": "openai-codex", "model": "gpt-6.2-astra", "thinking": "high"}
+        roles["code"] = {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "high"}
+        roles["tests"] = dict(roles["code"])
+        roles["review"] = {"provider": "opencode-go", "model": "minimax-m3.1-flash", "thinking": "high"}
+        profile["fallbacks"] = {"review": {"provider": "command-code", "model": "deepseek/deepseek-v4.1-flash", "thinking": "high"}}
+        (self.repo.bin / "pi").write_text(routes.FAKE_PI)
+        config = self.repo.config(profile)
+        for tier in ("S", "M", "L"):
+            with self.subTest(tier=tier):
+                for path in self.repo.log.glob("count-*"):
+                    path.unlink()
+                self.scenario["explore"]["tier"] = tier
+                self.scenario["extra_review"] = APPROVE
+                self.scenario["review"] = [
+                    {"_stop_reason": "error", "_error_message": routes.FAILED_GO},
+                    APPROVE,
+                ]
+                self.launch("fallback-" + tier, "--config", config)
+                self.assertEqual(routes.role_calls(self.repo, "review"), [
+                    ("opencode-go", "minimax-m3.1-flash", "high"),
+                    ("command-code", "deepseek/deepseek-v4.1-flash", "high"),
+                ])
+
+    def test_shared_model_question_resume_keeps_completed_roles(self):
+        profile = flow.base_config(automatic={"roots": ["."]})
+        profile["checks"][0]["argv"][0] = "python3"
+        roles = profile["roles"]
+        del roles["mini_review"]
+        shared = {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"}
+        for role in ("plan", "plan_review", "code", "tests", "review", "extra_review"):
+            roles[role] = dict(shared)
+        self.scenario["explore"]["tier"] = "M"
+        self.scenario["review"] = [QUESTION, APPROVE]
+        config = self.repo.config(profile)
+        self.launch("shared-question", "--config", config, "--defer-questions", expected=2)
+        decision = resume.FlowResumeTest.answer(self, self.tmp / "shared-question", "Нет")
+        calls = self.launch("shared-resume", "--retry-from", self.tmp / "shared-question", "--config", config)
+        self.assertEqual(calls, ["review"])
+        self.assertEqual(target(self.repo.calls()[-1]), ("openai-codex", "gpt-6.3-astra", "medium"))
+        self.assertEqual(requests(self.repo, "review")[0]["package"]["decisions"], [decision])
+
+    def test_legacy_profile_allows_one_model_for_every_role(self):
+        repo = flow.FlowAutonomyTest.fixture(self, "legacy-shared")
+        profile = flow.direct_config()
+        shared = {"provider": "fixture", "model": "model-code", "thinking": "off"}
+        for role in profile["roles"]:
+            profile["roles"][role] = dict(shared)
+        result = repo.run("out", task=repo.private("task.md", flow.TASK), config=repo.config(profile))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((repo.root / "out/result.patch").exists())
+        self.assertCountEqual([c["request"]["role"] for c in repo.calls()], list(profile["roles"]))
+        for call in repo.calls():
+            self.assertEqual(target(call), ("fixture", "model-code", "off"), call["request"]["role"])
+
+    def test_external_failure_uses_configured_astra_review_effort(self):
+        profile = flow.base_config(automatic={"roots": ["."]})
+        profile["checks"][0]["argv"][0] = "python3"
+        roles = profile["roles"]
+        roles["extra_review"] = roles.pop("mini_review")
+        roles["review"] = {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"}
+        self.scenario.update(code=[code(flow.SOURCE + "# first\n"), code(flow.CODE_TEXT)],
+                             red_advisor={"author": "code", "repair_paths": ["slug.py"]})
+        self.launch("high", "--config", self.repo.config(profile))
+        actual = [target(c) for c in self.repo.calls() if c["request"]["role"] in ("red_advisor", "review")]
+        self.assertEqual(actual, [("openai-codex", "gpt-6.3-astra", "high")] * 2)
+
+        self.scenario["code"] = code(flow.SOURCE + "# first\n")
+        roles["review"], roles["extra_review"] = roles["extra_review"], roles["review"]
+        calls = self.launch("missing", "--config", self.repo.config(profile), expected=2)
+        self.assertNotIn("red_advisor", calls)
+        self.assertEqual(flow.journal(self.tmp / "missing")[-1]["reason_code"], "repair_reviewer_missing")
+
     def test_initial_writers_get_own_targets_and_explicit_shared_inputs(self):
         folder = self.tmp / "plain"
         (folder / "tests").mkdir(parents=True)

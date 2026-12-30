@@ -33,12 +33,11 @@ func checkpointFixture(t *testing.T) (*workflow, deferredQuestion) {
 		checkpoint: &roleCheckpoint{entries: object{}}, routeState: &routeState{}, piUsage: &piUsage{}}
 	w.autoTree = w.openHeadTree(strings.Repeat("a", 40))
 	record := func(s step, route modelRoute, response object) {
-		reservation := routeReservation{s.stage, s.stage}
-		if w.routeState.claim(cfg.routeMatrix, reservation, route) != "" {
-			t.Error("Модель уже занята другой ролью", s.stage)
+		if !slices.Contains(cfg.routesFor(s.stage), route) || !cfg.routeAllowed(s.stage, route) {
+			t.Error("Маршрут не подходит роли", s.stage)
 			return
 		}
-		w.routeState.complete(reservation, route, true)
+		w.routeState.remember(s.stage, route.physical())
 		inv := invocation{payload: []byte(s.stage)}.withRoute(route)
 		if s.stage == "code" {
 			inv.writePaths = []string{"app.go"}
@@ -96,8 +95,8 @@ func TestResumeRestoresActualModelsAndKeepsQuota(t *testing.T) {
 	}
 	w.applyChanges(sourceFiles{}, "code", result)
 	if w.authorModels["code"][0]["provider"] != ccProvider ||
-		w.routeState.claim(w.config.routeMatrix, routeReservation{"mini_review", "mini_review"}, goDeepSeekHigh) != "model_conflict" {
-		t.Fatal("Модель автора может проверить свой код через другую подписку")
+		!w.routeState.used["code"][ccDeepSeek.physical()] || !w.routeState.used["tests"][ccGLM.physical()] {
+		t.Fatal("Не восстановились модель автора и занятые роли")
 	}
 	inv.payload = []byte("другой запрос")
 	if _, err := w.invokeRole(w.ctx, author, inv); err != invalidCheckpoint {
@@ -105,18 +104,58 @@ func TestResumeRestoresActualModelsAndKeepsQuota(t *testing.T) {
 	}
 }
 
-func TestResumeRedAdvisorCannotUseTheTestsModel(t *testing.T) {
+func TestResumeRedAdvisorKeepsPatchAccessForSharedModel(t *testing.T) {
 	cfg := &config{subscriptionRoutes: true, routeMatrix: subscriptionMatrixV2}
 	state := &routeState{}
-	if !state.restore(cfg, object{"tests": []any{ccDeepSeekLow.physical()}}) {
+	if !state.restore(cfg, object{"tests": []any{ccDeepSeekLow.physical()}}) ||
+		!state.used["tests"][ccDeepSeekLow.physical()] {
 		t.Fatal("Потерялась модель автора тестов")
 	}
-	if _, ok := cfg.reservation("red_advisor", sol62); ok {
+	if cfg.routeAllowed("red_advisor", sol62) {
 		t.Fatal("Советнику разрешили модель вне ревью")
 	}
-	advisor, ok := cfg.reservation("red_advisor", goDeepSeekHigh)
-	if !ok || state.claim(cfg.routeMatrix, advisor, goDeepSeekHigh) != "model_conflict" {
-		t.Fatal("На советника распространилось исключение для mini_review")
+	if !cfg.routeAllowed("red_advisor", goDeepSeekHigh) {
+		t.Fatal("Советнику запретили модель ревьюера из-за модели автора тестов")
+	}
+	if !state.restore(cfg, object{"tests": []any{ccDeepSeekLow.physical()},
+		"red_advisor": []any{goDeepSeekHigh.physical()}}) {
+		t.Fatal("Совпадение с моделью тестов заблокировало восстановление советника")
+	}
+	if (&routeState{}).restore(cfg, object{"red_advisor": []any{sol62.physical()}}) {
+		t.Fatal("Восстановление пропустило советника с моделью вне маршрутов ревью")
+	}
+}
+
+func TestRestoreAllowsSharedModelsAndKeepsLaneRoutes(t *testing.T) {
+	cfg := &config{subscriptionRoutes: true, routeMatrix: subscriptionMatrixV2}
+	var state routeState
+	used := object{
+		"plan":        []any{astra63.physical()},
+		"review":      []any{astra63.physical()},
+		"code":        []any{ccGLM.physical()},
+		"tests":       []any{ccDeepSeekLow.physical()},
+		"red_advisor": []any{goDeepSeekHigh.physical()},
+	}
+	if !state.restore(cfg, used) {
+		t.Fatal("Совпадение моделей между ролями заблокировало восстановление")
+	}
+	for lane, expected := range map[string]string{
+		"plan": astra63.physical(), "review": astra63.physical(), "code": ccGLM.physical(),
+		"tests": ccDeepSeekLow.physical(), "red_advisor": goDeepSeekHigh.physical(),
+	} {
+		if !state.used[lane][expected] {
+			t.Fatal("Не восстановился занятый маршрут", lane)
+		}
+	}
+	for name, invalid := range map[string]object{
+		"модель чужой роли":  {"tests": []any{ccGLM.physical()}},
+		"дубль модели":       {"tests": []any{ccDeepSeekLow.physical(), ccDeepSeekLow.physical()}},
+		"пустой список":      {"tests": []any{}},
+		"советник вне ревью": {"red_advisor": []any{sol62.physical()}},
+	} {
+		if (&routeState{}).restore(cfg, invalid) {
+			t.Fatal("Восстановление приняло недопустимый маршрут", name)
+		}
 	}
 }
 
@@ -158,8 +197,9 @@ func TestCheckpointRejectsDamagedFileBeforeUsingAnswer(t *testing.T) {
 		t.Fatal("Старая версия должна требовать полного запуска", err)
 	}
 	cases := map[string]func(object){
-		"модель вне маршрута": func(entry object) { entry["selection"] = astra63.selection() },
-		"файл другого автора": func(entry object) { entry["response"].(object)["files"].([]any)[0].(object)["path"] = "app_test.go" },
+		"модель вне маршрута":          func(entry object) { entry["selection"] = astra63.selection() },
+		"неверный уровень рассуждений": func(entry object) { entry["selection"] = ccDeepSeekLow.selection() },
+		"файл другого автора":          func(entry object) { entry["response"].(object)["files"].([]any)[0].(object)["path"] = "app_test.go" },
 		"секрет в файле": func(entry object) {
 			entry["response"].(object)["files"].([]any)[0].(object)["text"] = "password=" + strings.Repeat("x", 20)
 		},
@@ -258,7 +298,7 @@ func TestResumePendingMiniRepairChargesOnceAfterTwoAnswers(t *testing.T) {
 			{"stage": "tests", "id": "empty", "question": "Проверять пустой ввод?", "choices": []object{}, "response": object{"text": "Да"}},
 			{"stage": "tests", "id": "spaces", "question": "Учитывать пробелы?", "choices": []object{}, "response": object{"text": "Нет"}},
 		}}
-	w := &workflow{ctx: t.Context(), directory: d, piDir: d.dir.Name(), checkpoint: c, revision: 1, repairsLeft: 2,
+	w := &workflow{ctx: t.Context(), directory: d, out: d.dir.Name(), piDir: d.dir.Name(), checkpoint: c, revision: 1, repairsLeft: 2,
 		current: sourceFiles{}, piUsage: &piUsage{}, config: &config{inputLimit: 65536, outputLimit: 65536, timeout: 5 * time.Second,
 			automatic: &policy, frozen: &frozenSnapshot{files: original}, roles: map[string]object{"tests": model.selection()},
 			writePaths: map[string][]string{"code": {"app.go"}, "tests": {"app_test.go", "other_test.go"}}}}

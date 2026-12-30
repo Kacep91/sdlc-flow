@@ -24,6 +24,9 @@ func TestApplyJournal(t *testing.T) {
 		{"partial rollback", "unknown", "apply_partial", "concurrent"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.name != "patch only" && tc.name != "cancel after publish" {
+				requireProjectApply(t)
+			}
 			w, files := applyFixture(t)
 			w.patchOnly = tc.name == "patch only"
 			w.piUsage, w.revision = &piUsage{}, 1

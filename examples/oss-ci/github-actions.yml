@@ -1,0 +1,144 @@
+name: Flow OSS CI
+on:
+  workflow_dispatch:
+permissions: {}
+env:
+  FLOW_CI_PLATFORM: github
+  FLOW_SOURCE_SHA: ${{ vars.FLOW_SOURCE_SHA }}
+jobs:
+  generate:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    environment: flow-oss-ci
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    outputs:
+      generation: ${{ steps.flow.outputs.FLOW_GENERATION }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: '1.27.1'
+          cache: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - name: Build Flow and install Pi
+        shell: bash
+        env:
+          PI_PROVIDER: ${{ vars.FLOW_PI_PROVIDER }}
+          PI_MODEL: ${{ vars.FLOW_PI_MODEL }}
+          PI_THINKING: ${{ vars.FLOW_PI_THINKING }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$FLOW_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          source_dir="$RUNNER_TEMP/flow-source"
+          archive="$RUNNER_TEMP/flow-source.tar.gz"
+          mkdir "$source_dir"
+          curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --retry 2 --output "$archive" "https://codeload.github.com/Kacep91/sdlc-flow/tar.gz/$FLOW_SOURCE_SHA"
+          tar --extract --gzip --file "$archive" --directory "$source_dir" --strip-components=1
+          (cd "$source_dir"; GOTOOLCHAIN=local GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
+            go build -mod=readonly -o "$RUNNER_TEMP/sdlc" .)
+          cd "$RUNNER_TEMP"
+          npm install --prefix "$RUNNER_TEMP/flow-node" --ignore-scripts --no-audit --no-fund \
+            '@earendil-works/pi-coding-agent@1.12.0'
+          printf '%s\n' "$RUNNER_TEMP/flow-node/node_modules/.bin" >> "$GITHUB_PATH"
+          cd "$source_dir/examples/oss-ci"
+          python3 -B ./profile.py -- "$PI_PROVIDER" "$PI_MODEL" "$PI_THINKING" > "$RUNNER_TEMP/flow-profile.json"
+      - id: flow
+        shell: bash
+        env:
+          FLOW_PI_API_KEY: ${{ secrets.FLOW_PI_API_KEY }}
+        run: |
+          cd "$RUNNER_TEMP/flow-source/examples/oss-ci"
+          python3 -B ./ci.py generate --repo "$GITHUB_WORKSPACE" \
+            --binary "$RUNNER_TEMP/sdlc" --task ./catalog-task.txt \
+            --profile "$RUNNER_TEMP/flow-profile.json" --bundle "$RUNNER_TEMP/flow-candidate"
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: flow-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/flow-candidate/
+          if-no-files-found: error
+          retention-days: 1
+
+  verify:
+    needs: generate
+    if: needs.generate.outputs.artifact_id != '' && fromJSON(needs.generate.outputs.generation || '{}').status == 'candidate_ready'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    outputs:
+      verification: ${{ steps.flow.outputs.FLOW_VERIFICATION }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - &fetch_tools
+        name: Fetch pinned Flow tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$FLOW_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          tools="$RUNNER_TEMP/flow-tools"
+          mkdir "$tools"
+          for script in ci.py probe.py profile.py; do
+            curl --disable --fail --silent --show-error --proto '=https' --retry 2 \
+              --output "$tools/$script" \
+              "https://raw.githubusercontent.com/Kacep91/sdlc-flow/$FLOW_SOURCE_SHA/examples/oss-ci/$script"
+          done
+      - name: Prepare pinned image and probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/flow-tools"
+          chmod 0644 ./probe.py
+          image=$(python3 -B -c 'from ci import IMAGE; print(IMAGE)')
+          docker pull --platform=linux/amd64 "$image"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.generate.outputs.artifact_id }}
+          path: ${{ runner.temp }}/flow-candidate
+          merge-multiple: true
+      - id: flow
+        shell: bash
+        env:
+          FLOW_GENERATION: ${{ needs.generate.outputs.generation }}
+        run: |
+          cd "$RUNNER_TEMP/flow-tools"
+          python3 -B ./ci.py verify --repo "$GITHUB_WORKSPACE" --bundle "$RUNNER_TEMP/flow-candidate"
+
+  finish:
+    if: always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected
+    needs: [generate, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - *fetch_tools
+      - shell: bash
+        env:
+          GENERATE_RESULT: ${{ needs.generate.result }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          ARTIFACT_ID: ${{ needs.generate.outputs.artifact_id }}
+          FLOW_GENERATION: ${{ needs.generate.outputs.generation }}
+          FLOW_VERIFICATION: ${{ needs.verify.outputs.verification }}
+        run: |
+          args=()
+          if [[ "$GENERATE_RESULT" == success && "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]; then
+            args+=(--generation-ok)
+          fi
+          if [[ "$VERIFY_RESULT" == success ]]; then
+            args+=(--verification-ok)
+          fi
+          cd "$RUNNER_TEMP/flow-tools"
+          python3 -B ./ci.py finish "${args[@]}"

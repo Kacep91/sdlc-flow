@@ -1,16 +1,5 @@
 package flow
 
-/*
-#include <sys/ioctl.h>
-#include <poll.h>
-
-static int terminal_width(int fd) {
-	struct winsize size;
-	return ioctl(fd, TIOCGWINSZ, &size) == 0 ? size.ws_col : -1;
-}
-*/
-import "C"
-
 import (
 	"bytes"
 	"context"
@@ -22,24 +11,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 )
-
-func terminalSize(file *os.File) (int, bool) {
-	width := int(C.terminal_width(C.int(file.Fd())))
-	return width, width >= 0
-}
-
-func inputReady(file *os.File, ms int) (bool, error) {
-	pfd := C.struct_pollfd{fd: C.int(file.Fd()), events: C.POLLIN}
-	n, err := C.poll(&pfd, 1, C.int(ms))
-	if n < 0 && !errors.Is(err, syscall.EINTR) {
-		return false, err
-	}
-	return n > 0, nil
-}
 
 // В каноническом режиме терминал отдает по одной строке, из канала данные могут прийти частями.
 // Проверяем отмену, т.к. при прерывании команды канал может остаться открытым
@@ -150,7 +124,11 @@ func (t *terminal) describeChecks(c *config) {
 			space = "\n"
 		}
 		fmt.Fprintln(t.out, t.paint("33", "Только структура."+space+"Тесты проекта не запускаются"))
-		fmt.Fprintln(t.out, "Укажите команду тестов"+space+"в checks (--config FILE)")
+		if linuxPatchOnly {
+			fmt.Fprintln(t.out, "Тесты проекта запускайте"+space+"в отдельном задании CI")
+		} else {
+			fmt.Fprintln(t.out, "Укажите команду тестов"+space+"в checks (--config FILE)")
+		}
 	} else {
 		fmt.Fprintf(t.out, "Проверки из профиля · %d, включая внешние команды\n", len(c.checks))
 	}
@@ -531,6 +509,10 @@ func startFailure(err error) string {
 		if message := stageFailure(failure.code, failure.kind); message != "" {
 			return message
 		}
+	case errors.Is(err, errLinuxCheck):
+		return errLinuxCheck.Error()
+	case errors.Is(err, errOutChanged):
+		return "Папку с результатом или ее родителя изменили во время запуска. Выберите новый путь для --out"
 	case errors.Is(err, errSnapshotLimit):
 		return "Превышен лимит на количество файлов или объем данных. Сузьте область поиска в automatic.roots"
 	case errors.Is(err, errSnapshotPaths):
@@ -548,6 +530,9 @@ func startFailure(err error) string {
 		case "automatic scope requires roots or configured paths":
 			return "Не задана область поиска. Укажите automatic.roots в профиле"
 		case "no committed HEAD; use --unborn-fixture only for a new fixture", "--repo must be a Git worktree root", "git rev-parse failed (exit 128)":
+			if linuxPatchOnly {
+				return "Для --committed укажите корень Git-репозитория, где уже есть коммит"
+			}
 			return "Для --committed укажите корень Git-репозитория, где уже есть коммит. Если хотите читать рабочую папку, уберите --committed"
 		case "HEAD changed after preflight", "source folder changed after discovery":
 			return stageFailure("source_changed", "")
@@ -590,12 +575,15 @@ func stageFailure(code, kind string) string {
 	case "repair_unresolved", "mini_reject":
 		return "Не удалось выбрать допустимое исправление. Уточните, какие файлы можно менять"
 	case "repair_reviewer_missing":
-		return "Назначьте openai-codex/gpt-6.3-astra с уровнем medium на роль review. В старом профиле подойдёт mini_review или review. Запустите задачу заново"
+		return "Назначьте openai-codex/gpt-6.3-astra на роль review. В старом профиле подойдёт mini_review или review. Запустите задачу заново"
 	case "repair_private_context":
 		return "Автоматическое исправление остановлено. Добавьте в задачу ответы на открытые вопросы и новые требования, затем запустите ее заново"
 	case "review_reject":
 		return "Итоговое ревью отклонило изменения. Уточните критерии приёмки"
 	case "check_red", "check_failure", "check_exit":
+		if linuxPatchOnly {
+			return "Проверка структуры не прошла. Посмотрите журнал запуска"
+		}
 		return "Проверка не прошла. Сверьте команды и коды выхода в checks"
 	case "question_expired":
 		return "Время на ответ истекло. Добавьте решение в задачу и повторите запуск"

@@ -11,6 +11,13 @@ import (
 	"testing"
 )
 
+func requireProjectApply(t *testing.T) {
+	t.Helper()
+	if linuxPatchOnly {
+		t.Skip("applying patches is unsupported on Linux")
+	}
+}
+
 func applyFixture(t *testing.T) (*workflow, sourceFiles) {
 	t.Helper()
 	w := folderWorkflow(t)
@@ -65,6 +72,7 @@ func checkApplyEntries(t *testing.T, dir string, want ...string) {
 }
 
 func TestApplyProject(t *testing.T) {
+	requireProjectApply(t)
 	w, files := applyFixture(t)
 	folderWrite(t, w.repo, "context", "read")
 	contextPath := filepath.Join(w.repo, "context")
@@ -116,6 +124,7 @@ func TestApplyProject(t *testing.T) {
 }
 
 func TestApplyProjectRollback(t *testing.T) {
+	requireProjectApply(t)
 	w, files := applyFixture(t)
 	a := checkApplied(t, w.repo, "a", "old", 0600)
 	run := checkApplied(t, w.repo, "src/run", "first", 0751)
@@ -138,6 +147,7 @@ func TestApplyProjectRollback(t *testing.T) {
 }
 
 func TestApplyProjectPreservesConcurrentEdits(t *testing.T) {
+	requireProjectApply(t)
 	for _, name := range []string{"a", "more/sub/new"} {
 		t.Run(name, func(t *testing.T) {
 			w, files := applyFixture(t)
@@ -158,6 +168,7 @@ func TestApplyProjectPreservesConcurrentEdits(t *testing.T) {
 }
 
 func TestApplyProjectPreservesMetadataEdit(t *testing.T) {
+	requireProjectApply(t)
 	w, files := applyFixture(t)
 	name := filepath.Join(w.repo, "a")
 	err := w.applyProject(files, func() error {
@@ -175,6 +186,7 @@ func TestApplyProjectPreservesMetadataEdit(t *testing.T) {
 }
 
 func TestApplyProjectDisplacedOriginal(t *testing.T) {
+	requireProjectApply(t)
 	w, files := applyFixture(t)
 	root, err := openDirectory(w.repo)
 	if err != nil {
@@ -267,6 +279,7 @@ func TestApplyProjectConflicts(t *testing.T) {
 }
 
 func TestApplyProjectLocked(t *testing.T) {
+	requireProjectApply(t)
 	w, files := applyFixture(t)
 	err := w.applyProject(files, func() error {
 		other := *w
@@ -282,6 +295,7 @@ func TestApplyProjectLocked(t *testing.T) {
 }
 
 func TestApplyProjectWorktree(t *testing.T) {
+	requireProjectApply(t)
 	for _, replaced := range []bool{false, true} {
 		w, files := applyFixture(t)
 		tree := folderOpen(t, w)

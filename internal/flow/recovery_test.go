@@ -17,6 +17,9 @@ import (
 
 func TestRecoveryParallelAuthors(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", dir)
 	fd, err := os.Open(dir)
 	if err != nil {
@@ -33,7 +36,7 @@ func TestRecoveryParallelAuthors(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := workflow{
-		ctx: context.Background(), directory: journal, revision: 1,
+		ctx: context.Background(), directory: journal, out: dir, revision: 1,
 		activeAuthors: map[string]step{}, current: sourceFiles{}, piUsage: &piUsage{models: map[string]piTotals{}},
 		config: &config{timeout: 5 * time.Second, inputLimit: 65536, outputLimit: 65536, roles: map[string]object{}, writePaths: map[string][]string{}}}
 	for _, role := range []string{"code", "tests"} {

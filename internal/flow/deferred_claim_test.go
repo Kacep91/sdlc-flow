@@ -76,7 +76,11 @@ func TestDeferredRetryReleasesAnswerAfterFailure(t *testing.T) {
 	old := answeredRun(t)
 	for _, outcome := range []string{"unknown", "cancel", "review_reject"} {
 		w, lease := claimRetry(t, old)
-		if _, diag := startOutput(t, 3, "", "ci", "collect", "--out", old.out); !strings.Contains(diag, string(busyDeferred)) {
+		wantBusy := busyDeferred
+		if linuxPatchOnly {
+			wantBusy = unclearDeferred
+		}
+		if _, diag := startOutput(t, 3, "", "ci", "collect", "--out", old.out); !strings.Contains(diag, string(wantBusy)) {
 			t.Fatal("не видно, что ответ занят")
 		}
 		status := "stopped"
@@ -128,6 +132,9 @@ func TestDeferredRetryRequiresLiveLeaseAndRecoversWithoutCollect(t *testing.T) {
 }
 
 func TestDeferredCollectAfterInterruptedRetry(t *testing.T) {
+	if linuxPatchOnly {
+		t.Skip("local collect does not resolve interrupted retries on Linux")
+	}
 	for _, outcome := range []string{"interrupted", "unknown", "before_question", "result.patch", deferredName, "stopped", "ok", "missing", "replaced", "lease", "broken"} {
 		t.Run(outcome, func(t *testing.T) {
 			old := answeredRun(t)
@@ -183,6 +190,9 @@ func TestDeferredCollectAfterInterruptedRetry(t *testing.T) {
 }
 
 func TestDeferredPendingNoticeDoesNotReopenSending(t *testing.T) {
+	if linuxPatchOnly {
+		t.Skip("external CI notice channels are disabled on Linux")
+	}
 	w, lease := deferredFixture(t)
 	if _, err := w.finishRun("stopped", ""); err != nil {
 		t.Fatal(err)
@@ -237,6 +247,9 @@ func TestDeferredRetryChecksOriginalDecisionsBeforeClaim(t *testing.T) {
 
 func TestDeferredReplaceRecoversOnlyPrivatePendingFiles(t *testing.T) {
 	for _, name := range []string{deferredAnswerName, ciNoticeName} {
+		if name == ciNoticeName && linuxPatchOnly {
+			continue
+		}
 		for _, kind := range []string{"private", "public", "symlink", "hardlink"} {
 			t.Run(name+"/"+kind, func(t *testing.T) {
 				w, lease := deferredFixture(t)

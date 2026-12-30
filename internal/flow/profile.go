@@ -14,6 +14,7 @@ import (
 )
 
 const profileLimit = 1 << 20
+const linuxProfileExport = "Сохраните вывод sdlc config в файл вне проекта и передайте его через --config FILE"
 
 // В CLI выводим только готовые подсказки. В ошибках парсера и файловой системы
 // могут быть приватные пути или фрагменты профиля
@@ -29,6 +30,9 @@ func profileMessage(err error) string {
 	case errors.Is(err, os.ErrExist):
 		return "Файл уже существует. Укажите другой путь через --config FILE"
 	case errors.Is(err, os.ErrNotExist):
+		if linuxPatchOnly {
+			return "Профиль не найден. Проверьте путь. Если нужен новый файл: " + linuxProfileExport
+		}
 		return "Профиль не найден. Проверьте путь или создайте файл командой sdlc init"
 	case errors.Is(err, os.ErrPermission):
 		return "Нет доступа к профилю. Проверьте права на файл и папку"
@@ -165,6 +169,9 @@ func (opts startOptions) loadProfile(repo string) (path string, data []byte, c *
 		case err.Error() == "invalid documentation.max_parallel_writers":
 			return "", nil, nil, profileHint("Для documentation.max_parallel_writers укажите целое число от 1 до 5")
 		case strings.Contains(err.Error(), "check"), strings.Contains(err.Error(), "RED"):
+			if linuxPatchOnly {
+				return "", nil, nil, profileHint(`В checks укажите встроенную проверку с argv ["sdlc", "structure"] без параметров пробы. Тесты проекта запускайте в отдельном задании CI`)
+			}
 			return "", nil, nil, profileHint("В checks нужна хотя бы одна проверка. Если old_code включен, укажите внешнюю команду и коды RED от 1 до 255 в red_exit_codes. Для встроенной проверки уберите probeArgv, fixtureId и probeExitCode")
 		default:
 			return "", nil, nil, profileHint("Сверьте поля и роли полного профиля с образцом из sdlc config")
@@ -248,6 +255,10 @@ func profileCLI(args []string) int {
 	case len(args) == 3 && args[0] == "config" && args[1] == "--resolve":
 		data, err = resolveProfile(args[2])
 	case len(args) > 0 && args[0] == "init":
+		if linuxPatchOnly {
+			fmt.Fprintln(os.Stderr, "Команда init недоступна на Linux.", linuxProfileExport)
+			return 3
+		}
 		var explicit string
 		switch {
 		case len(args) == 1:
@@ -263,7 +274,11 @@ func profileCLI(args []string) int {
 		path, err = initProfile(explicit)
 		data = []byte(path + "\n")
 	default:
-		fmt.Fprintln(os.Stderr, profileUsage)
+		if linuxPatchOnly {
+			fmt.Fprintln(os.Stderr, "Проверьте параметры команды в sdlc config --help")
+		} else {
+			fmt.Fprintln(os.Stderr, profileUsage)
+		}
 		return 3
 	}
 	if err != nil {

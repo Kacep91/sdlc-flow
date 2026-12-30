@@ -41,6 +41,9 @@ func TestPlainIgnoreWildcards(t *testing.T) {
 }
 
 func TestPlainFolderRulesAndNewPaths(t *testing.T) {
+	if linuxPatchOnly {
+		t.Skip("plain folder case rules are unsupported on Linux")
+	}
 	w := folderWorkflow(t)
 	folderWrite(t, w.repo, ".gitignore", "/local-only/\n**/scratch/*.go\n*.log\n!visible.log\nitem[0-9].go\n!data/\n")
 	folderWrite(t, w.repo, "sub/.gitignore", "tmp?/\n!kept.log\n")

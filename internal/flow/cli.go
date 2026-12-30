@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -72,6 +73,76 @@ SDLC читает задачу до EOF.
 Интеграции   run, prepare, amend, ask, answer, receipt
              sdlc run --auto [--committed | --worktree] [--docs] ...  ·  sdlc КОМАНДА --help`
 
+const linuxPatchOnly = runtime.GOOS == "linux"
+const linuxStartOnly = "На Linux запустите sdlc start с --committed --patch-only, без --docs и вложений"
+
+const linuxHelp = `SDLC  ·  Патч из Git на Linux
+
+  sdlc start [DIR] --committed --patch-only [параметры]
+  sdlc DIR --committed --patch-only [параметры]
+
+Укажите корень Git-репозитория или запустите команду из него.
+SDLC берет файлы из HEAD, не читает локальные правки и не меняет проект.
+В выбранном сценарии разрешена только встроенная проверка sdlc structure.
+Тесты и другие команды проекта не запускаются. Режим документации и вложения недоступны.
+После проверки и обязательных ревью SDLC сохраняет result.patch и печатает путь к нему.
+
+  --task FILE|-   Прочитать задачу из файла или stdin. Без флага - из stdin
+  --config FILE   Взять профиль из файла вне проекта
+  --out DIR       Сохранить результат в новой папке вне проекта, без символических ссылок
+  --dry-run       Показать источник файлов, проверки и модели без запуска
+  --plain         Простой вывод без цвета
+  --quiet         Скрыть вывод в stderr и отключить интерактивные вопросы
+
+Вопросы в CI
+  --defer-questions  Сохранить вопрос в OUT/needs-input.json и выйти с кодом 2
+  --retry-from OUT   Учесть сохраненный ответ. Включает --defer-questions
+  --restart          Пройти все этапы заново с ответом. Только с --retry-from
+  Для отложенных вопросов передайте задачу из файла или перенаправьте stdin.
+  Укажите абсолютные пути в --out и --retry-from. Для повтора нужен новый --out.
+  Ответьте через sdlc ci answer и повторите запуск за 24 часа без смены HEAD,
+  задачи и профиля. Можно учесть до трех ответов.
+
+Примеры
+  sdlc start ./project --committed --patch-only --dry-run
+  sdlc start ./project --committed --patch-only --task task.txt --out /tmp/flow-out --defer-questions
+
+  sdlc config --help   Как посмотреть профиль
+  sdlc ci --help       Как сохранить и проверить ответ локально`
+
+const linuxCIHelp = `Отложенные вопросы в CI на Linux
+
+  sdlc ci answer --out OUT [--id ID]
+  sdlc ci collect --out OUT
+
+Укажите абсолютный путь к папке запуска с правами 0700. При перенаправлении
+укажите --id из OUT/needs-input.json и передайте ответ в stdin до EOF:
+  sdlc ci answer --out /tmp/flow-out --id ID < answer.txt
+
+collect только проверяет локальный ответ: 0 - ответ сохранен, 2 - ответа нет,
+3 - ошибка. Папка с .ci-notice.json не подходит. Внешние каналы недоступны.
+
+После ответа повторите sdlc start --committed --patch-only с теми же HEAD,
+задачей и профилем. Передайте прежнюю папку в --retry-from и новую в --out.`
+
+func startHelp() string {
+	if linuxPatchOnly {
+		return linuxHelp
+	}
+	return help
+}
+
+var errLinuxCheck = errors.New("На Linux в выбранном сценарии поддерживается только встроенная проверка sdlc structure")
+
+func checkLinuxProfile(c *config) error {
+	if len(c.checks) == 0 || slices.ContainsFunc(c.checks, func(entry check) bool {
+		return !entry.structural() || entry.oldCode || entry.probe != nil
+	}) {
+		return errLinuxCheck
+	}
+	return nil
+}
+
 type cliArgs struct {
 	command                                string
 	values                                 map[string]string
@@ -79,6 +150,7 @@ type cliArgs struct {
 	runBase                                time.Time
 	worktree, committed, patchOnly, docs   bool
 	repoInfo                               os.FileInfo
+	outParent                              *os.File
 	terminal                               *terminal
 	deferred                               *deferredRun
 }
@@ -339,11 +411,19 @@ func (w *workflow) openAutomaticSource(worktree bool) error {
 	w.scenario, err = chooseScenario(w.autoTree, "")
 	if err == nil && w.scenario != "" {
 		_, err = w.automaticReceipt(w.autoTree, w.scenario)
+		if err == nil && linuxPatchOnly {
+			err = checkLinuxProfile(w.config)
+		}
 	}
 	return err
 }
 
 func runCLI(ctx context.Context, args cliArgs) (string, error) {
+	_, prepared := args.values["prepared"]
+	_, bundled := args.values["bundle"]
+	if linuxPatchOnly && (args.outParent == nil || !args.auto || !args.committed || !args.patchOnly || args.worktree || args.docs || args.unborn || prepared || bundled) {
+		return "", errors.New(linuxStartOnly)
+	}
 	repo, err := canonicalRepo(args.values["repo"])
 	if err != nil {
 		return "", err
@@ -362,20 +442,29 @@ func runCLI(ctx context.Context, args cliArgs) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err = os.Lstat(out); err == nil {
-		return "", errors.New("out already exists; runs are never reused")
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	out, err = realpathAllowMissing(out)
-	if err != nil {
-		return "", err
+	if linuxPatchOnly {
+		if err = verifyStorageDirectory(filepath.Dir(out), args.outParent); err != nil {
+			return "", err
+		}
+		parent := runDirectory{dir: args.outParent}
+		if exists, err := parent.exists(filepath.Base(out)); err != nil || exists {
+			return "", errors.New("out already exists or is inaccessible; runs are never reused")
+		}
+	} else {
+		if _, err = os.Lstat(out); err == nil {
+			return "", errors.New("out already exists; runs are never reused")
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		out, err = realpathAllowMissing(out)
+		if err != nil {
+			return "", err
+		}
 	}
 	if projectpath.UnderFold(out, repo) {
 		return "", errors.New("out must be outside the source repository")
 	}
-	_, prepared := args.values["prepared"]
 	var configuration *config
 	var configPath, taskPath string
 	var task []byte
@@ -384,7 +473,7 @@ func runCLI(ctx context.Context, args cliArgs) (string, error) {
 		if err == nil {
 			taskPath, task, err = readPrivateInput(args.values["task"], repo, configuration.inputLimit)
 			if args.auto && errors.Is(err, errPrivateInputLimit) {
-				return "", autoRefusal(out, "limit", nil)
+				return "", autoRefusal(out, args.outParent, "limit", nil)
 			}
 		}
 	} else {
@@ -425,7 +514,7 @@ func runCLI(ctx context.Context, args cliArgs) (string, error) {
 		w.profilePath = configPath
 		_, w.bundle, err = preparationBundle(ctx, args, repo, configuration)
 		if err != nil {
-			return "", autoRefusal(out, "bundle", bundleIssue(err))
+			return "", autoRefusal(out, args.outParent, "bundle", bundleIssue(err))
 		}
 		if !args.worktree && !args.committed {
 			root, err := folderGitRoot(repo)
@@ -438,7 +527,7 @@ func runCLI(ctx context.Context, args cliArgs) (string, error) {
 			return "", err
 		}
 		if w.scenario == "" {
-			return "", autoRefusal(out, "scenario", nil)
+			return "", autoRefusal(out, args.outParent, "scenario", nil)
 		}
 		if w.deferred != nil && w.deferred.retryFrom != "" {
 			if err = w.retryDeferred(false); err != nil {
@@ -464,7 +553,7 @@ func runCLI(ctx context.Context, args cliArgs) (string, error) {
 		return "", err
 	} else if issue != "" {
 		if args.auto {
-			return "", autoRefusal(out, issue, nil)
+			return "", autoRefusal(out, args.outParent, issue, nil)
 		}
 		return "", fmt.Errorf("check preflight refused: %s", issue)
 	}
@@ -472,7 +561,7 @@ func runCLI(ctx context.Context, args cliArgs) (string, error) {
 	if w.autoTree != nil {
 		discovery, err = w.prepareDiscovery()
 		if args.auto && errors.Is(err, errSnapshotLimit) {
-			return "", autoRefusal(out, "limit", nil)
+			return "", autoRefusal(out, args.outParent, "limit", nil)
 		}
 		if err != nil {
 			return "", err
@@ -481,10 +570,7 @@ func runCLI(ctx context.Context, args cliArgs) (string, error) {
 	if err = ctx.Err(); err != nil {
 		return "", err
 	}
-	if err = createOut(out); err != nil {
-		return "", err
-	}
-	fd, err := openPrivate(out)
+	fd, err := createRunOut(out, args.outParent)
 	if err != nil {
 		return "", err
 	}
@@ -585,17 +671,30 @@ func cli(ctx context.Context, args []string) int {
 	runBase := time.Now()
 	if len(args) == 0 {
 		if _, tty := terminalSize(os.Stdin); !tty {
-			fmt.Fprintln(os.Stderr, help)
+			fmt.Fprintln(os.Stderr, startHelp())
 			return 3
 		}
 		return startCLI(ctx, nil)
 	}
+	commandHelp := len(args) == 2 && (args[1] == "--help" || args[1] == "-h")
 	switch args[0] {
 	case "init", "config":
+		if linuxPatchOnly && commandHelp {
+			if args[0] == "init" {
+				fmt.Println("Команда init недоступна на Linux. Встроенный профиль можно посмотреть через sdlc config.")
+			} else {
+				fmt.Println("sdlc config                Вывести встроенный профиль в JSON\nsdlc config --resolve DIR  Показать профиль для корня Git-репозитория по абсолютному пути")
+			}
+			return 0
+		}
 		return profileCLI(args)
 	case "start":
 		return startCLI(ctx, args[1:])
 	case "ci":
+		if linuxPatchOnly && commandHelp {
+			fmt.Println(linuxCIHelp)
+			return 0
+		}
 		if len(args) > 1 && slices.Contains([]string{"notify", "collect", "answer", "-h", "--help"}, args[1]) {
 			return ciCLI(ctx, args[1:])
 		}
@@ -605,20 +704,24 @@ func cli(ctx context.Context, args []string) int {
 		return startCLI(ctx, args)
 	}
 	parsed, err := parseCLI(args)
-	usage := help
-	switch parsed.command {
-	case "run":
-		usage = runUsage
-	case "amend":
-		usage = amendUsage
-	case "prepare":
-		usage = prepareUsage
-	case "answer":
-		usage = answerUsage
-	case "ask":
-		usage = askUsage
-	case "receipt":
-		usage = receiptUsage
+	usage := startHelp()
+	if linuxPatchOnly && parsed.command != "" {
+		usage = fmt.Sprintf("Команда %s недоступна на Linux. Поддерживаемые команды: sdlc --help", parsed.command)
+	} else {
+		switch parsed.command {
+		case "run":
+			usage = runUsage
+		case "amend":
+			usage = amendUsage
+		case "prepare":
+			usage = prepareUsage
+		case "answer":
+			usage = answerUsage
+		case "ask":
+			usage = askUsage
+		case "receipt":
+			usage = receiptUsage
+		}
 	}
 	if parsed.command == "run" && (parsed.quiet || slices.ContainsFunc(args, func(arg string) bool {
 		return arg == "--quiet" || strings.HasPrefix(arg, "--quiet=")
@@ -642,6 +745,12 @@ func cli(ctx context.Context, args []string) int {
 	if parsed.help {
 		fmt.Println(usage)
 		return 0
+	}
+	if linuxPatchOnly {
+		if !parsed.quiet {
+			fmt.Fprintln(os.Stderr, linuxStartOnly)
+		}
+		return 3
 	}
 	switch parsed.command {
 	case "amend":

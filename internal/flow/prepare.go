@@ -481,6 +481,9 @@ func preparationBundle(ctx context.Context, args cliArgs, repo string, config *c
 }
 
 func prepareCLI(ctx context.Context, args cliArgs) error {
+	if linuxPatchOnly {
+		return errors.New(linuxStartOnly)
+	}
 	repo, err := canonicalRepo(args.values["repo"])
 	if err != nil {
 		return err
@@ -603,11 +606,8 @@ func prepareCLI(ctx context.Context, args cliArgs) error {
 	return err
 }
 
-func autoRefusal(out, issue string, details object) error {
-	if err := createOut(out); err != nil {
-		return err
-	}
-	fd, err := openPrivate(out)
+func autoRefusal(out string, parent *os.File, issue string, details object) error {
+	fd, err := createRunOut(out, parent)
 	if err != nil {
 		return err
 	}

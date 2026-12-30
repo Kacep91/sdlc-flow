@@ -340,6 +340,9 @@ func nodeTestArgs(argv []string) bool {
 }
 
 func runCheck(ctx context.Context, candidate, scratch, profile string, argv []string, timeout time.Duration, limit int) (processResult, error) {
+	if linuxPatchOnly {
+		return processResult{}, errLinuxCheck
+	}
 	sandbox := "/usr/bin/sandbox-exec"
 	if !executable(sandbox) {
 		return processResult{}, errors.New("sandbox-exec is required; checks never run without it")

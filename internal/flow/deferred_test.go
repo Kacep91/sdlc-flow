@@ -43,6 +43,9 @@ func TestDeferredStartRequiresCommittedPatchAndNewOutput(t *testing.T) {
 }
 
 func TestDeferredDryRunLeavesInputsAndOutputAlone(t *testing.T) {
+	if linuxPatchOnly {
+		t.Skip("dry-run fixture uses a plain folder unavailable on Linux")
+	}
 	root := startFixture(t)
 	if err := os.Mkdir("ci", 0700); err != nil {
 		t.Fatal(err)

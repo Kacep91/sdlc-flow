@@ -1,0 +1,72 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true"'
+    - when: never
+stages: [generate, verify, finish]
+variables:
+  FLOW_CI_PLATFORM: gitlab
+  FLOW_TOOLS: /opt/flow-ci/source/examples/oss-ci
+  FF_GIT_URLS_WITHOUT_TOKENS: "true"
+
+generate:
+  stage: generate
+  tags: [flow-generate]
+  timeout: 30 minutes
+  script:
+    - |
+      set -euo pipefail
+      umask 077
+      profile=$(mktemp)
+      trap 'rm -f -- "$profile"' EXIT
+      python3 -B "$FLOW_TOOLS/profile.py" -- "$FLOW_PI_PROVIDER" "$FLOW_PI_MODEL" "$FLOW_PI_THINKING" > "$profile"
+      python3 -B "$FLOW_TOOLS/ci.py" generate --repo "$CI_PROJECT_DIR" \
+        --binary /opt/flow-ci/sdlc --task "$FLOW_TOOLS/catalog-task.txt" \
+        --profile "$profile" --bundle .flow-candidate --env-file .flow-candidate.env
+  artifacts:
+    when: on_success
+    expire_in: 1 day
+    paths: [.flow-candidate/]
+    reports:
+      dotenv: .flow-candidate.env
+
+verify:
+  stage: verify
+  tags: [flow-verify]
+  timeout: 5 minutes
+  needs:
+    - job: generate
+      artifacts: true
+  script:
+    - |
+      set -euo pipefail
+      python3 -B "$FLOW_TOOLS/ci.py" verify --repo "$CI_PROJECT_DIR" \
+        --bundle .flow-candidate --env-file .flow-verification.env > .flow-checked.json
+  artifacts:
+    when: on_success
+    expire_in: 1 day
+    paths: [.flow-checked.json]
+    reports:
+      dotenv: .flow-verification.env
+
+finish:
+  stage: finish
+  tags: [flow-finish]
+  timeout: 2 minutes
+  when: always
+  variables:
+    GIT_STRATEGY: empty
+  needs:
+    - job: generate
+      artifacts: true
+    - job: verify
+      artifacts: true
+  script:
+    - |
+      args=()
+      if [[ -s .flow-candidate/receipt.json && "$(cat .flow-candidate/receipt.json)" == "${FLOW_GENERATION:-}" ]]; then
+        args+=(--generation-ok)
+      fi
+      if [[ -s .flow-checked.json && "$(cat .flow-checked.json)" == "${FLOW_VERIFICATION:-}" ]]; then
+        args+=(--verification-ok)
+      fi
+      python3 -B "$FLOW_TOOLS/ci.py" finish "${args[@]}"

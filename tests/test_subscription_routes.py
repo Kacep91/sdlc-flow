@@ -387,26 +387,24 @@ class SubscriptionRoutesTest(unittest.TestCase):
         self.assertEqual(failed["reason_code"], "subscription_routes_unavailable")
         self.assertFalse((repo.root / "out/result.patch").exists())
 
-    def test_a_reviewer_is_not_served_by_the_authors_model(self):
+    def test_a_reviewer_reuses_the_authors_model_after_quota(self):
         repo = self.fixture(code=[
             {"_stop_reason": "error", "_error_message": "429: " + json.dumps({
                 "message": "You have hit your ChatGPT usage limit (plus plan). Try again in ~40 min.",
                 "type": "usage_limit_reached"})},
             {"status": "ok", "files": [{"path": "slug.py", "text": CODE_TEXT}]},
-        ], mini_review=[{"status": "approve", "reason": "served by an independent model"}])
+        ], mini_review=[{"status": "approve", "reason": "served after the quota"}])
         result = self.run_flow(repo)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([provider for role, provider, _, _ in repo.routes() if role == "code"],
                          ["openai-codex", "opencode-go"],
                          "code is authored by the OpenCode DeepSeek line")
         self.assertEqual([model for role, _, model, _ in repo.routes() if role == "mini_review"],
-                         ["minimax-m3.1-flash"],
-                         "the mini-review never runs on the model that wrote the patch")
+                         ["deepseek-v4.1-flash"],
+                         "the mini-review may reuse the model that wrote the patch")
         self.assertEqual(outcomes(repo.root / "out", "mini_review"),
                          [("openai-codex", "gpt-6.2-astra", "skipped_subscription_quota"),
-                          ("opencode-go", "deepseek-v4.1-flash", "skipped_model_conflict"),
-                          ("command-code", "deepseek/deepseek-v4.1-flash", "skipped_model_conflict"),
-                          ("opencode-go", "minimax-m3.1-flash", "response")])
+                          ("opencode-go", "deepseek-v4.1-flash", "response")])
 
     def test_a_past_reset_reopens_the_line_and_a_future_reset_keeps_it_closed(self):
         cases = {
@@ -649,27 +647,26 @@ class SubscriptionRoutesTest(unittest.TestCase):
         scenario.update(overrides)
         return self.fixture(**scenario)
 
-    def test_v2_red_advisor_never_borrows_the_tests_deepseek_exception(self):
+    def test_v2_red_advisor_reuses_the_tests_deepseek_model(self):
         repo = self.red_scenario(plan=[
             {"_stop_reason": "error", "_error_message": "You have hit your ChatGPT usage limit (plus plan). Try again in ~40 min."},
             {"status": "ok", "steps": ["strip the input"], "interfaces": ["slugify(text) -> str"],
              "acceptance": ["leading and trailing whitespace is removed"]}])
         result = self.run_flow(repo, config=v2_config())
-        self.assertNotEqual(result.returncode, 0,
-                            "without an independent RED lane the run stops safely")
-        self.assertEqual(role_calls(repo, "red_advisor"), [],
-                         "the advisor is not sent to the DeepSeek lines the tests already hold")
-        self.assertEqual([role for role, _, _, _ in repo.routes()].count("code"), 1,
-                         "no repair is attempted")
-        self.assertFalse((repo.root / "out/result.patch").exists(), "nothing is published")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(role_calls(repo, "red_advisor"),
+                         [("opencode-go", "deepseek-v4.1-flash", "high")],
+                         "the advisor uses the tests DeepSeek line after the Codex quota")
+        self.assertEqual([role for role, _, _, _ in repo.routes()].count("code"), 2,
+                         "the advised repair is attempted once")
+        self.assertIn("+" + CODE_TEXT.splitlines()[1],
+                      (repo.root / "out/result.patch").read_text(), "the repaired patch is published")
         details = terminal(repo.root / "out")
         self.assertEqual([(row["provider"], row["model"], row["outcome"])
                           for row in details["red_advisor_routing"]], [
             ("openai-codex", "gpt-6.3-astra", "skipped_subscription_quota"),
-            ("opencode-go", "deepseek-v4.1-flash", "skipped_model_conflict"),
-            ("command-code", "deepseek/deepseek-v4.1-flash", "skipped_model_conflict"),
-            ("openai-codex", "gpt-6.2-astra", "skipped_subscription_quota"),
-        ], "Codex is exhausted and the DeepSeek lines stay reserved for tests")
+            ("opencode-go", "deepseek-v4.1-flash", "response"),
+        ], "the Codex quota is respected and the shared DeepSeek model is allowed")
 
     def test_v2_red_advisor_still_reaches_astra_when_cc_and_go_are_exhausted(self):
         repo = self.red_scenario(explore=[

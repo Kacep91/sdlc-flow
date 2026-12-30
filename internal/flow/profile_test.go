@@ -154,21 +154,33 @@ func TestEffectiveTierOnlyRaisesRisk(t *testing.T) {
 	}
 }
 
-func TestTieredReviewerCannotReuseWriterAfterFallback(t *testing.T) {
+func TestTieredReviewerCanReuseWriterAfterFallback(t *testing.T) {
+	alias := modelRoute{ccProvider, strings.ToUpper(ccDeepSeek.model), "high"}
+	cfg := &config{routeMatrix: tieredMatrix, roles: map[string]object{
+		"code": goDeepSeekHigh.selection(), "tests": goDeepSeekHigh.selection(),
+		"review": astra63.selection(), "extra_review": sol62.selection(),
+	}, fallbacks: map[string]modelRoute{"review": alias, "extra_review": alias}}
 	var state routeState
 	for _, role := range writers {
-		r := routeReservation{role, role}
-		if conflict := state.claim(tieredMatrix, r, goDeepSeekHigh); conflict != "" {
-			t.Fatal(conflict)
+		if !cfg.routeAllowed(role, goDeepSeekHigh) {
+			t.Fatalf("writer %s route is not allowed", role)
 		}
-		state.complete(r, goDeepSeekHigh, true)
+		state.remember(role, goDeepSeekHigh.physical())
 	}
 	for _, role := range []string{"review", "extra_review"} {
-		r := routeReservation{role, role}
-		alias := modelRoute{ccProvider, strings.ToUpper(ccDeepSeek.model), "high"}
-		if conflict := state.claim(tieredMatrix, r, alias); conflict != "model_conflict" {
-			t.Fatal("reviewer reused writer under an alias", role)
+		if !slices.Contains(cfg.routesFor(role), alias) || !cfg.routeAllowed(role, alias) {
+			t.Fatalf("reviewer %s fallback route is not allowed", role)
 		}
+		state.remember(role, alias.physical())
+		if alias.physical() != goDeepSeekHigh.physical() || !state.used[role][goDeepSeekHigh.physical()] {
+			t.Fatalf("reviewer %s did not remember the shared model", role)
+		}
+	}
+	if !(&routeState{}).restore(cfg, object{
+		"code": []any{goDeepSeekHigh.physical()}, "tests": []any{goDeepSeekHigh.physical()},
+		"review": []any{goDeepSeekHigh.physical()}, "extra_review": []any{goDeepSeekHigh.physical()},
+	}) {
+		t.Fatal("restore blocked shared fallback model")
 	}
 }
 
@@ -177,12 +189,27 @@ func TestProfileCLIAndPriority(t *testing.T) {
 	xdg := filepath.Join(root, "xdg", "sdlc", "config.json")
 	profileOutput(t, 0, "init", "--help")
 	profileOutput(t, 3, "init", "--config=")
-	profileOutput(t, 0, "init")
-	if info, err := os.Stat(xdg); err != nil || info.Mode().Perm() != 0600 {
-		t.Fatalf("invalid initialized file: %v, %v", info, err)
-	}
-	if data, err := os.ReadFile(xdg); err != nil || !bytes.Equal(data, profileOutput(t, 0, "config")) {
-		t.Fatal("профиль из init отличается от вывода config", err)
+	if linuxPatchOnly {
+		if msg := profileOutput(t, 3, "init"); !strings.Contains(string(msg), "sdlc config") {
+			t.Fatalf("init hint on Linux: %q", msg)
+		}
+		if _, err := os.Stat(xdg); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("init wrote a profile on Linux")
+		}
+		if err := os.MkdirAll(filepath.Dir(xdg), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(xdg, []byte(configs.DefaultProfile), 0600); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		profileOutput(t, 0, "init")
+		if info, err := os.Stat(xdg); err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("invalid initialized file: %v, %v", info, err)
+		}
+		if data, err := os.ReadFile(xdg); err != nil || !bytes.Equal(data, profileOutput(t, 0, "config")) {
+			t.Fatal("профиль из init отличается от вывода config", err)
+		}
 	}
 	if got := profileOutput(t, 0, "config", "--resolve", repo); !bytes.Equal(got, jsonLine(object{"path": xdg})) {
 		t.Fatalf("external resolution printed more than the path: %q", got)
@@ -190,8 +217,16 @@ func TestProfileCLIAndPriority(t *testing.T) {
 	env, explicit := filepath.Join(root, "env.json"), filepath.Join(root, "explicit.json")
 	t.Setenv("SDLC_CONFIG", env)
 	profileOutput(t, 3, "config", "--resolve", repo)
-	profileOutput(t, 0, "init", "--config", env)
-	profileOutput(t, 0, "init", "--config=explicit.json")
+	if linuxPatchOnly {
+		for _, path := range []string{env, explicit} {
+			if err := os.WriteFile(path, []byte(configs.DefaultProfile), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	} else {
+		profileOutput(t, 0, "init", "--config", env)
+		profileOutput(t, 0, "init", "--config=explicit.json")
+	}
 	for arg, want := range map[string]string{"": env, "explicit.json": explicit} {
 		path, data, _, err := loadStartProfile(repo, arg)
 		if err != nil || path != want || string(data) != configs.DefaultProfile {
@@ -201,19 +236,34 @@ func TestProfileCLIAndPriority(t *testing.T) {
 	if err := os.WriteFile(env, []byte("broken"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	profileOutput(t, 3, "init")
 	profileOutput(t, 3, "config", "--resolve", repo)
-	if data, err := os.ReadFile(env); err != nil || string(data) != "broken" {
-		t.Fatal("init overwrote the existing profile")
+	if !linuxPatchOnly {
+		profileOutput(t, 3, "init")
+		if data, err := os.ReadFile(env); err != nil || string(data) != "broken" {
+			t.Fatal("init overwrote the existing profile")
+		}
 	}
 	if _, _, _, err := loadStartProfile(repo, explicit); err != nil {
 		t.Fatalf("explicit profile must win over invalid SDLC_CONFIG: %v", err)
 	}
 	t.Setenv("SDLC_CONFIG", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
-	profileOutput(t, 0, "init")
+	home := filepath.Join(root, "home", ".config", "sdlc", "config.json")
+	if linuxPatchOnly {
+		if err := os.MkdirAll(filepath.Dir(home), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(home, []byte(configs.DefaultProfile), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if msg := profileMessage(os.ErrNotExist); strings.Contains(msg, "sdlc init") || !strings.Contains(msg, "config") {
+			t.Fatalf("missing profile hint on Linux: %q", msg)
+		}
+	} else {
+		profileOutput(t, 0, "init")
+	}
 	path, _, _, err := loadStartProfile(repo, "")
-	if err != nil || path != filepath.Join(root, "home", ".config", "sdlc", "config.json") {
+	if err != nil || path != home {
 		t.Fatalf("home profile %q: %v", path, err)
 	}
 }
@@ -333,6 +383,25 @@ func TestProfileOptionsAndModelSharing(t *testing.T) {
 		}
 	}
 	profiles := raw["roles"].(object)
+	for _, role := range []string{"plan", "plan_review", "code", "tests", "review", "extra_review"} {
+		profiles[role] = goDeepSeekHigh.selection()
+	}
+	shared, err := parseProfile(raw, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state routeState
+	if !state.restore(shared, object{
+		"plan": []any{goDeepSeekHigh.model}, "plan_review": []any{goDeepSeekHigh.model},
+		"code": []any{goDeepSeekHigh.model}, "tests": []any{goDeepSeekHigh.model},
+		"review": []any{goDeepSeekHigh.model}, "extra_review": []any{goDeepSeekHigh.model},
+	}) {
+		t.Fatal("failed to restore a shared tiered model")
+	}
+	profiles["plan"], profiles["plan_review"] = ccDeepSeek.selection(), goDeepSeekHigh.selection()
+	if _, err := parseProfile(raw, true); err != nil {
+		t.Fatalf("rejected a plan reviewed by the same physical model under an alias: %v", err)
+	}
 	// В прежних профилях роли авторов и обоих ревьюеров можно совмещать.
 	delete(raw, "fallbacks")
 	delete(profiles, "extra_review")
@@ -343,12 +412,12 @@ func TestProfileOptionsAndModelSharing(t *testing.T) {
 		t.Fatalf("rejected one model for both authors and both reviewers: %v", err)
 	}
 	profiles["plan"], profiles["plan_review"] = goGLM.selection(), goGLM.selection()
-	if _, err := parseProfile(raw, true); err == nil {
-		t.Fatal("accepted the same model for plan and plan_review")
+	if _, err := parseProfile(raw, true); err != nil {
+		t.Fatalf("rejected the same model for plan and plan_review: %v", err)
 	}
 	profiles["plan"], profiles["plan_review"] = ccGLM.selection(), goGLM.selection()
-	if _, err := parseProfile(raw, true); err == nil {
-		t.Fatal("accepted a plan reviewed by the same physical model")
+	if _, err := parseProfile(raw, true); err != nil {
+		t.Fatalf("rejected a plan reviewed by the same physical model: %v", err)
 	}
 	for _, matrix := range []string{subscriptionMatrix, subscriptionMatrixV2} {
 		for _, role := range roles {

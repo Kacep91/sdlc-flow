@@ -31,6 +31,7 @@ func (r modelRoute) selection() object {
 	return object{"provider": r.provider, "model": r.model, "thinking": r.thinking}
 }
 
+// В checkpoint поле used хранит имена моделей без учета регистра и известных алиасов
 func (r modelRoute) physical() string {
 	model := strings.ToLower(r.model)
 	if strings.EqualFold(r.provider, ccProvider) && (model == "deepseek/deepseek-v4.1-flash" || model == "z-ai/glm-5.3-flash") {
@@ -87,8 +88,17 @@ var subscriptionV2Routes = map[string][]modelRoute{
 
 func (c *config) routesFor(lane string) []modelRoute {
 	if c.tiered() {
-		if lane == "format_advisor" || lane == "red_advisor" {
+		if lane == "format_advisor" {
 			return []modelRoute{astra63}
+		}
+		if lane == "red_advisor" {
+			// Советнику доступен только явно настроенный маршрут ревьюера.
+			for _, route := range c.routesFor("review") {
+				if route.provider == astraProvider && route.model == astraModel {
+					return []modelRoute{route}
+				}
+			}
+			return nil
 		}
 		selection, ok := c.roles[lane]
 		if !ok {
@@ -151,26 +161,16 @@ func (subscriptionQuota) Error() string { return quotaExhausted }
 
 const routeCooldownName = ".route-cooldown.json"
 
-type routeReservation struct{ lane, owner string }
-
-func (c *config) reservation(lane string, candidate modelRoute) (routeReservation, bool) {
-	if lane != "red_advisor" {
-		return routeReservation{lane, lane}, true
-	}
-	// После совета по RED модель не может сама внести правки или заменить второго ревьюера
-	for _, owner := range []string{"review", "mini_review"} {
-		if slices.Contains(c.routesFor(owner), candidate) {
-			return routeReservation{lane, owner}, true
-		}
-	}
-	return routeReservation{}, false
+func (c *config) routeAllowed(lane string, candidate modelRoute) bool {
+	// Советнику с доступом к патчу можно передать только маршрут ревьюера
+	return lane != "red_advisor" || slices.Contains(c.routesFor("review"), candidate) ||
+		slices.Contains(c.routesFor("mini_review"), candidate)
 }
 
 type routeState struct {
 	directory *runDirectory
 	mu        sync.Mutex
-	used      map[routeReservation]stringSet
-	active    map[routeReservation]map[string]int
+	used      map[string]stringSet
 }
 
 func (s *routeState) cooldown(ctx context.Context, provider string, update time.Time) (time.Time, error) {
@@ -208,59 +208,16 @@ func validCooldown(resets object) bool {
 	return true
 }
 
-var routeConflicts = map[string][]string{
-	"plan": {"plan_review"}, "plan_review": {"plan"},
-	"code":  {"tests", "mini_review", "review", "extra_review"},
-	"tests": {"code", "mini_review", "review", "extra_review"}, "mini_review": {"code", "tests", "review"},
-	"review":       {"code", "tests", "mini_review", "extra_review"},
-	"extra_review": {"code", "tests", "review"},
-}
-
-func (s *routeState) claim(matrix string, reservation routeReservation, candidate modelRoute) string {
+func (s *routeState) remember(lane, model string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	model := candidate.physical()
-	for _, other := range routeConflicts[reservation.owner] {
-		if matrix == tieredMatrix && slices.Contains(writers, reservation.owner) && slices.Contains(writers, other) {
-			continue
-		}
-		red := routeReservation{"red_advisor", other}
-		if s.used[red][model] || s.active[red][model] != 0 {
-			return "model_conflict"
-		}
-		if matrix == subscriptionMatrixV2 && model == goDeepSeek.model &&
-			((reservation.lane == "tests" && other == "mini_review") || (reservation.lane == "mini_review" && other == "tests")) {
-			continue
-		}
-		peer := routeReservation{other, other}
-		if s.used[peer][model] || s.active[peer][model] != 0 {
-			return "model_conflict"
-		}
+	if s.used == nil {
+		s.used = map[string]stringSet{}
 	}
-	if s.active == nil {
-		s.active = map[routeReservation]map[string]int{}
+	if s.used[lane] == nil {
+		s.used[lane] = stringSet{}
 	}
-	if s.active[reservation] == nil {
-		s.active[reservation] = map[string]int{}
-	}
-	s.active[reservation][model]++
-	return ""
-}
-
-func (s *routeState) complete(reservation routeReservation, candidate modelRoute, used bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	model := candidate.physical()
-	s.active[reservation][model]--
-	if used {
-		if s.used == nil {
-			s.used = map[routeReservation]stringSet{}
-		}
-		if s.used[reservation] == nil {
-			s.used[reservation] = stringSet{}
-		}
-		s.used[reservation][model] = true
-	}
+	s.used[lane][model] = true
 }
 
 // При смене подписки повторяем только запрос к модели. За саму попытку,
@@ -283,8 +240,7 @@ func (w *workflow) invokeRouted(ctx context.Context, lane string, from modelRout
 			trace = append(trace, merge(candidate.selection(), object{"outcome": "images_unsupported"}))
 			continue
 		}
-		reservation, allowed := w.config.reservation(lane, candidate)
-		if !allowed {
+		if !w.config.routeAllowed(lane, candidate) {
 			trace = append(trace, merge(candidate.selection(), object{"outcome": "skipped_private_context"}))
 			continue
 		}
@@ -296,17 +252,15 @@ func (w *workflow) invokeRouted(ctx context.Context, lane string, from modelRout
 			trace = append(trace, merge(candidate.selection(), object{"outcome": "skipped_" + quotaExhausted}))
 			continue
 		}
-		if reason := w.routeState.claim(w.config.routeMatrix, reservation, candidate); reason != "" {
-			trace = append(trace, merge(candidate.selection(), object{"outcome": "skipped_" + reason}))
-			continue
-		}
 		attempt, err := invoke(ctx, candidate)
 		if ctxErr := routeContextError(ctx); ctxErr != nil {
 			err = ctxErr
 		}
 		var limit subscriptionQuota
 		quota := errors.As(err, &limit)
-		w.routeState.complete(reservation, candidate, attempt.started && !quota)
+		if attempt.started && !quota {
+			w.routeState.remember(lane, candidate.physical())
+		}
 		outcome := "response"
 		if quota {
 			outcome = quotaExhausted

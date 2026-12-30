@@ -682,6 +682,9 @@ const (
 )
 
 func (w *workflow) astraReviewsCandidate() bool {
+	if w.config.tiered() {
+		return len(w.config.routesFor("red_advisor")) > 0
+	}
 	if w.config.routed() {
 		return slices.Contains(w.config.routesFor("review"), astra63)
 	}

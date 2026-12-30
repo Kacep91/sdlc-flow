@@ -1,0 +1,17 @@
+Fix lookup(sku: str) -> str | None in catalog.py. Store SKUs as exact strings.
+Do not trim them or convert them to numbers. "007" must return "Bond", "7"
+must return "Seven", and "0007" and "x" must return None. Change only catalog.py
+and tests/test_catalog.py, in UTF-8 without a BOM.
+
+The verifier accepts a single direct lookup of the unmodified argument in the
+same catalog dictionary. Keep the existing data, setup, and lookup signature
+and docstring. You may remove the old conversion helper if nothing else uses it.
+
+Add a standard CatalogTests(unittest.TestCase) class in tests/test_catalog.py.
+The method test_leading_zero_sku must contain exactly one assertion:
+self.assertEqual(lookup("007"), "Bond"). Import unittest and import lookup from
+catalog, without aliases. The lookup import can be at module level or at the
+start of a test method. Other test methods may use only assertEqual or
+assertIsNone on lookup with literal strings and expected strings or None.
+You may add the standard unittest.main guard. Do not add any other code,
+decorators or hooks. The mandatory test runs unchanged with both catalog versions.

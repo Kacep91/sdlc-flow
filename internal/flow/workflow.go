@@ -223,6 +223,9 @@ func (w *workflow) begin(specs []step, allowAmend, active bool) ([]step, error) 
 		if err := w.ctx.Err(); err != nil {
 			return err
 		}
+		if err := w.checkRunPath(); err != nil {
+			return err
+		}
 		if allowAmend {
 			if err := w.checkAmendment(); err != nil {
 				return err
@@ -752,6 +755,16 @@ func (w *workflow) attemptEvidence(attempt string, original, files sourceFiles, 
 	return patch, evidence, ref, nil
 }
 
+func (w *workflow) checkRunPath() error {
+	if !linuxPatchOnly {
+		return nil
+	}
+	if err := requirePrivate(w.directory.dir); err != nil {
+		return errOutChanged
+	}
+	return verifyStorageDirectory(w.out, w.directory.dir)
+}
+
 func (w *workflow) publish(attempt string, files sourceFiles, patch []byte, evidence, refData object) error {
 	if err := w.autoTree.verifySource(); err != nil {
 		if errors.Is(err, errSourceChanged) {
@@ -811,12 +824,18 @@ func (w *workflow) publish(attempt string, files sourceFiles, patch []byte, evid
 		}
 		row := journalRow("publish", "finished", details)
 		err = w.directory.durableRow(row, func() error {
+			if err := w.checkRunPath(); err != nil {
+				return errors.Join(err, w.directory.unlink(pending), w.directory.sync())
+			}
 			if err := w.directory.link(pending, result); err != nil {
 				return err
 			}
 			err := w.directory.unlink(pending)
 			if err == nil {
 				err = w.directory.sync()
+			}
+			if err == nil {
+				err = w.checkRunPath()
 			}
 			if err != nil {
 				return errors.Join(err, w.directory.unlink(result), w.directory.sync())
@@ -959,6 +978,9 @@ func (w *workflow) runRevision(original sourceFiles, baseline, planInput object)
 	}
 	files := w.current
 	w.testsOnly = true
+	if err = w.checkRunPath(); err != nil {
+		return err
+	}
 	rev := fmt.Sprintf("revision-%d", w.revision)
 	if err = os.Mkdir(filepath.Join(w.out, rev), 0777); err != nil {
 		return err
@@ -1041,6 +1063,9 @@ func (w *workflow) runRevision(original sourceFiles, baseline, planInput object)
 }
 
 func (w *workflow) run(unborn bool, discovery *discoveryStart) error {
+	if err := w.checkRunPath(); err != nil {
+		return err
+	}
 	w.piUsage = &piUsage{}
 	if w.config.routed() {
 		if w.routeState == nil {

@@ -30,10 +30,6 @@ func sameAccess(a, b os.FileInfo) bool {
 	return a.Mode() == b.Mode() && x.Uid == y.Uid && x.Gid == y.Gid
 }
 
-func changeTime(info os.FileInfo) syscall.Timespec {
-	return info.Sys().(*syscall.Stat_t).Ctimespec
-}
-
 // Из прав в снимок Git попадает только бит исполнения. При открытии запоминаем
 // ID и права файла. Переименование меняет ctime, но сохраняет mtime
 func (v *projectVersion) verify(f *os.File, renamed bool) error {

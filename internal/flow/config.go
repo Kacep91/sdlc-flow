@@ -329,19 +329,6 @@ func parseProfile(value any, preparing bool) (*config, error) {
 			c.fallbacks[role] = routeOf(selection)
 		}
 	}
-	if c.tiered() {
-		for _, role := range []string{"review", "extra_review"} {
-			for _, other := range routeConflicts[role] {
-				if selection := c.roles[other]; selection != nil && routeOf(c.roles[role]).physical() == routeOf(selection).physical() {
-					return nil, fmt.Errorf("%s and %s must use different models", role, other)
-				}
-			}
-		}
-	}
-	plan, reviewer := routeOf(c.roles["plan"]), routeOf(c.roles["plan_review"])
-	if strings.EqualFold(plan.model, reviewer.model) || plan.physical() == reviewer.physical() {
-		return nil, errors.New("plan and plan_review must use different models")
-	}
 	if policy, found := raw["route_policy"]; found {
 		if c.tiered() {
 			return nil, errors.New("subscription-v1 and subscription-v2 require mini_review")

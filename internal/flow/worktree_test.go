@@ -177,6 +177,9 @@ func TestFolderDiscoveryLimits(t *testing.T) {
 }
 
 func TestFolderRefusesUnsafePaths(t *testing.T) {
+	if linuxPatchOnly {
+		t.Skip("plain folder case rules are unsupported on Linux")
+	}
 	w := folderWorkflow(t)
 	folderWrite(t, w.repo, ".gitignore", "denied/\n*.ignored\n")
 	for _, name := range []string{"a.go", ".env", ".omp/key", ".codex/config", ".claude/prompt", ".hidden/file", "cache/file", "vendor/a.go", "denied/x", "old.ignored", "config.pem", "linked", "other/project.go"} {
@@ -397,6 +400,9 @@ func TestFolderNarrowBlockedAncestor(t *testing.T) {
 }
 
 func TestFolderScenarioOutsideRoots(t *testing.T) {
+	if linuxPatchOnly {
+		t.Skip("plain folder selector rules are unsupported on Linux")
+	}
 	w := folderWorkflow(t)
 	w.config.automatic.roots = []string{"src", "tests"}
 	w.config.scenarios = []scenario{{id: "node", script: "test", marker: "node:test"}}

@@ -107,9 +107,20 @@ func TestStartPatchOnly(t *testing.T) {
 	if _, err := parseCLI([]string{"prepare", "--repo=r", "--task=t", "--config=c", "--prepared=p", "--patch-only"}); err == nil {
 		t.Fatal("prepare accepted --patch-only")
 	}
-	for _, args := range [][]string{{"--help"}, {"start", "--help"}, {"run", "--help"}} {
+	help := [][]string{{"--help"}, {"start", "--help"}}
+	if !linuxPatchOnly {
+		help = append(help, []string{"run", "--help"})
+	}
+	for _, args := range help {
 		out, diag := startOutput(t, 0, "", args...)
-		if diag != "" || !strings.Contains(out, "--patch-only") || !strings.Contains(out, "применяет изменения") {
+		if diag != "" || !strings.Contains(out, "--patch-only") ||
+			(!linuxPatchOnly && !strings.Contains(out, "применяет изменения")) {
+			t.Fatal(out, diag)
+		}
+	}
+	if linuxPatchOnly {
+		out, diag := startOutput(t, 0, "", "run", "--help")
+		if diag != "" || !strings.Contains(out, "Linux") || strings.Contains(out, "применяет изменения") {
 			t.Fatal(out, diag)
 		}
 	}
@@ -222,6 +233,9 @@ func startFixture(t *testing.T) string {
 }
 
 func TestStartDryRun(t *testing.T) {
+	if linuxPatchOnly {
+		t.Skip("dry-run preview uses a plain folder fixture unavailable on Linux")
+	}
 	startFixture(t)
 	for _, args := range [][]string{{"./run", "--dry-run", "--task=missing"}, {"start", "--plain", "--dry-run", "--patch-only", "--", "-проект"}} {
 		out, diag := startOutput(t, 0, "private task", args...)
@@ -263,6 +277,9 @@ func TestStartDryRun(t *testing.T) {
 }
 
 func TestStartDocsDirectoryAndDryRun(t *testing.T) {
+	if linuxPatchOnly {
+		t.Skip("documentation mode is disabled on Linux")
+	}
 	startFixture(t)
 	if err := os.Rename("run", "docs"); err != nil {
 		t.Fatal(err)
@@ -286,6 +303,9 @@ func TestStartDocsDirectoryAndDryRun(t *testing.T) {
 }
 
 func TestStartDocsAllowsOneWriterWithoutChangingProfile(t *testing.T) {
+	if linuxPatchOnly {
+		t.Skip("documentation mode is disabled on Linux")
+	}
 	root := startFixture(t)
 	raw, err := strictJSON([]byte(configs.DefaultProfile))
 	if err != nil {
@@ -321,6 +341,9 @@ func TestStartDocsAllowsOneWriterWithoutChangingProfile(t *testing.T) {
 }
 
 func TestStartPrivateInputs(t *testing.T) {
+	if linuxPatchOnly {
+		t.Skip("start without --committed --patch-only is rejected on Linux")
+	}
 	root := startFixture(t)
 	task := "личная задача\nвторая строка\n"
 	if err := os.WriteFile("мой текст", []byte(task), 0600); err != nil {
@@ -368,6 +391,9 @@ func TestStartPrivateInputs(t *testing.T) {
 }
 
 func TestStartReplacedDirectory(t *testing.T) {
+	if linuxPatchOnly {
+		t.Skip("run is unavailable on Linux")
+	}
 	startFixture(t)
 	repo, info, err := startRepo("run")
 	if err != nil {

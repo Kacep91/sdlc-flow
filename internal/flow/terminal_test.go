@@ -14,7 +14,11 @@ import (
 
 func terminalJournal(t *testing.T) *runJournal {
 	t.Helper()
-	fd, err := os.Open(t.TempDir())
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := os.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

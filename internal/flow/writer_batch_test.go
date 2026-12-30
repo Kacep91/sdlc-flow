@@ -36,7 +36,7 @@ func writerWorkflow(t *testing.T, paths []string) *workflow {
 	p := defaultAutomatic()
 	p.roots = []string{"."}
 	model := modelRoute{"fixture", "writer", "low"}
-	w := &workflow{ctx: t.Context(), directory: d, piDir: d.dir.Name(), revision: 1, deferred: &deferredRun{},
+	w := &workflow{ctx: t.Context(), directory: d, out: d.dir.Name(), piDir: d.dir.Name(), revision: 1, deferred: &deferredRun{},
 		activeAuthors: map[string]step{}, current: sourceFiles{}, piUsage: &piUsage{}, checkpoint: &roleCheckpoint{entries: object{}},
 		config: &config{automatic: &p, fileLimit: 64, inputLimit: 1 << 20, outputLimit: 1 << 20, timeout: 5 * time.Second,
 			roles:      map[string]object{"explore": sol62.selection(), "plan": astra63.selection(), "plan_review": opus.selection(), "code": model.selection()},

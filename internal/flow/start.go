@@ -145,7 +145,7 @@ func startPath(raw string) (string, error) {
 // Для mkdirat нужен дескриптор уже проверенной папки.
 // По ссылкам не переходим, права существующих папок не меняем
 func stateDirectories(path string, create bool) error {
-	dir, err := openDirectory(path)
+	dir, err := openStorageDirectory(path)
 	if err == nil {
 		return dir.Close()
 	}
@@ -164,17 +164,25 @@ func stateDirectories(path string, create bool) error {
 	return err
 }
 
+const linuxStatePathHint = "Укажите в XDG_STATE_HOME абсолютный путь к своей папке вне проекта без символических ссылок. Подойдут права 0700. У каталогов по пути проверьте запрет записи для группы и остальных; общие папки со sticky bit, как /tmp, допустимы"
+
 func startStorage(repo, out string) (string, string, error) {
 	state := os.Getenv("XDG_STATE_HOME")
 	if state == "" {
 		home, err := os.UserHomeDir()
 		if err != nil || !filepath.IsAbs(home) {
+			if linuxPatchOnly {
+				return "", "", errors.New("Не удалось определить домашнюю папку. " + linuxStatePathHint)
+			}
 			return "", "", errors.New("Не удалось определить домашнюю папку. Укажите в XDG_STATE_HOME абсолютный путь вне проекта")
 		}
 		state = home + "/.local/state"
 	}
 	runs, err := startPath(state + "/sdlc/runs")
 	if !filepath.IsAbs(state) || err != nil || projectpath.UnderFold(runs, repo) || stateDirectories(runs, false) != nil {
+		if linuxPatchOnly {
+			return "", "", errors.New("Папка для запусков недоступна или небезопасна. " + linuxStatePathHint)
+		}
 		return "", "", errors.New("Папка для запусков недоступна или небезопасна. Укажите в XDG_STATE_HOME абсолютный путь вне проекта без символических ссылок")
 	}
 	if out == "" {
@@ -184,7 +192,7 @@ func startStorage(repo, out string) (string, string, error) {
 	if err != nil || projectpath.UnderFold(out, repo) || projectpath.UnderFold(runs, out) {
 		return "", "", errors.New("Для --out выберите новую папку вне проекта, отдельно от хранилища запусков")
 	}
-	parent, err := openDirectory(filepath.Dir(out))
+	parent, err := openStorageDirectory(filepath.Dir(out))
 	if err != nil {
 		return "", "", errors.New("Не удалось открыть родительскую папку для --out. Укажите путь внутри существующей папки без символических ссылок")
 	}
@@ -283,8 +291,11 @@ func startCLI(ctx context.Context, args []string) int {
 		return ui.fail(err.Error())
 	}
 	if opts.help {
-		fmt.Println(help)
+		fmt.Println(startHelp())
 		return 0
+	}
+	if linuxPatchOnly && (!opts.committed || !opts.patchOnly || opts.docs) {
+		return ui.fail(linuxStartOnly)
 	}
 	repo, repoInfo, err := startRepo(opts.dir)
 	if err != nil {
@@ -293,6 +304,18 @@ func startCLI(ctx context.Context, args []string) int {
 	path, data, c, err := opts.loadProfile(repo)
 	if err != nil {
 		return ui.fail(profileMessage(err))
+	}
+	var parent *os.File
+	if linuxPatchOnly && opts.out != "" {
+		out, err := startPath(opts.out)
+		if err != nil {
+			return ui.fail("Укажите в --out новую папку вне проекта")
+		}
+		parent, err = openStorageDirectory(filepath.Dir(out))
+		if err != nil {
+			return ui.fail("Укажите в --out новую папку без символических ссылок, в которую другие пользователи не могут писать")
+		}
+		defer parent.Close()
 	}
 	runs, out, err := startStorage(repo, opts.out)
 	if err != nil {
@@ -305,7 +328,8 @@ func startCLI(ctx context.Context, args []string) int {
 		}
 	}
 	ui.header(opts, path == "")
-	if opts.dryRun {
+	if opts.dryRun || linuxPatchOnly {
+		// Проверяем сценарий до записи входов. В runCLI заново проверяем выбранный коммит и профиль
 		w := &workflow{ctx: ctx, repo: repo, config: c}
 		if err = w.openAutomaticSource(!opts.committed); err != nil {
 			return ui.fail(startFailure(err))
@@ -313,11 +337,13 @@ func startCLI(ctx context.Context, args []string) int {
 		if w.scenario == "" {
 			return ui.fail(scenarioFailure)
 		}
-		if _, _, err = w.firstDiscoveryPack(); err != nil {
-			return ui.fail(startFailure(err))
+		if opts.dryRun {
+			if _, _, err = w.firstDiscoveryPack(); err != nil {
+				return ui.fail(startFailure(err))
+			}
+			ui.preview(c, len(w.available))
+			return 0
 		}
-		ui.preview(c, len(w.available))
-		return 0
 	}
 	if opts.deferQuestions && ui.stdinTTY && (opts.task == "" || opts.task == "-") {
 		return ui.fail("Передайте задачу через --task FILE или перенаправьте stdin")
@@ -328,13 +354,23 @@ func startCLI(ctx context.Context, args []string) int {
 	}
 	dir, err := storeStartInputs(runs, task, data)
 	if err != nil {
+		if linuxPatchOnly {
+			return ui.fail("Не удалось сохранить задачу и профиль. Проверьте свободное место. " + linuxStatePathHint)
+		}
 		return ui.fail("Не удалось сохранить задачу и профиль. Проверьте свободное место и права на запись в $XDG_STATE_HOME или ~/.local/state")
 	}
 	if out == "" {
 		out = filepath.Join(dir, "out")
+		if linuxPatchOnly {
+			parent, err = openPrivate(dir)
+			if err != nil {
+				return ui.fail(startFailure(err))
+			}
+			defer parent.Close()
+		}
 	}
 	run := cliArgs{command: "run", auto: true, worktree: !opts.committed, committed: opts.committed, interactive: ui.interactive,
-		repoInfo: repoInfo, patchOnly: opts.patchOnly, quiet: opts.quiet, docs: opts.docs, deferred: opts.deferredRun(task, data),
+		repoInfo: repoInfo, outParent: parent, patchOnly: opts.patchOnly, quiet: opts.quiet, docs: opts.docs, deferred: opts.deferredRun(task, data),
 		terminal: ui, runBase: time.Now(), values: map[string]string{
 			"repo": repo, "out": out, "task": filepath.Join(dir, "task.txt"), "config": filepath.Join(dir, "config.json"),
 		}}

@@ -50,7 +50,8 @@ func checkCIAnswer(t *testing.T, d *runDirectory, q deferredQuestion, want objec
 
 func TestCICLIRejectsExtraArgumentsWithoutPrintingThem(t *testing.T) {
 	out, diag := startOutput(t, 0, "", "ci", "--help")
-	if diag != "" || !strings.Contains(out, "sdlc ci collect") || !strings.Contains(out, "SDLC_TELEGRAM_USER_ID") {
+	if diag != "" || !strings.Contains(out, "sdlc ci collect") ||
+		(!linuxPatchOnly && !strings.Contains(out, "SDLC_TELEGRAM_USER_ID")) {
 		t.Fatal("В справке нет команды сбора или настроек Telegram")
 	}
 	for _, args := range [][]string{
@@ -73,10 +74,12 @@ func TestCIFileRepeatsOnlyEventAndKeepsFirstAnswer(t *testing.T) {
 	d, q := ciStoppedRun(t)
 	path := d.dir.Name()
 	want := string(jsonLine(object{"event": "needs_input", "head": q.Head, "id": q.ID, "stage": "plan", "deadline_ms": q.deadline}))
-	for range 2 {
-		out, diag := startOutput(t, 0, "", "ci", "notify", "--channel=file", "--out", path)
-		if diag != "" || out != want {
-			t.Fatal("В stdout должна быть одна строка события")
+	if !linuxPatchOnly {
+		for range 2 {
+			out, diag := startOutput(t, 0, "", "ci", "notify", "--channel=file", "--out", path)
+			if diag != "" || out != want {
+				t.Fatal("В stdout должна быть одна строка события")
+			}
 		}
 	}
 	startOutput(t, 2, "", "ci", "collect", "--out", path)
@@ -100,7 +103,15 @@ func TestCIFileRepeatsOnlyEventAndKeepsFirstAnswer(t *testing.T) {
 	checkCIAnswer(t, d, q, object{"choiceId": "test"})
 }
 
+func requireChannelCI(t *testing.T) {
+	t.Helper()
+	if linuxPatchOnly {
+		t.Skip("external CI channels are disabled on Linux")
+	}
+}
+
 func TestCINotifySendsOnceAfterAddingWebhookToken(t *testing.T) {
+	requireChannelCI(t)
 	d, q := ciStoppedRun(t)
 	path := d.dir.Name()
 	t.Setenv("SDLC_WEBHOOK_URL", "https://hooks.invalid/input")
@@ -138,6 +149,7 @@ func TestCINotifySendsOnceAfterAddingWebhookToken(t *testing.T) {
 }
 
 func TestCINotifyRetriesAfterHTTP401Or403(t *testing.T) {
+	requireChannelCI(t)
 	t.Setenv("SDLC_WEBHOOK_URL", "https://hooks.invalid/private-path")
 	t.Setenv("SDLC_GITHUB_REPO", "owner/private-project")
 	t.Setenv("SDLC_GITHUB_ASSIGNEE", "private-user")
@@ -202,6 +214,7 @@ func TestCINotifyRetriesAfterHTTP401Or403(t *testing.T) {
 }
 
 func TestCIUnconfirmedNoticeAllowsOnlyManualAnswer(t *testing.T) {
+	requireChannelCI(t)
 	d, q := ciStoppedRun(t)
 	path := d.dir.Name()
 	t.Setenv("SDLC_WEBHOOK_URL", "https://hooks.invalid/input")
@@ -227,6 +240,7 @@ func TestCIUnconfirmedNoticeAllowsOnlyManualAnswer(t *testing.T) {
 }
 
 func TestCICollectSkipsEditedReplyAndStopsAfterNewMessage(t *testing.T) {
+	requireChannelCI(t)
 	d, q := ciStoppedRun(t)
 	path := d.dir.Name()
 	t.Setenv("SDLC_TELEGRAM_BOT_TOKEN", "123:test-token")
@@ -277,6 +291,7 @@ func TestCICollectSkipsEditedReplyAndStopsAfterNewMessage(t *testing.T) {
 }
 
 func TestCICollectRejectsDamagedFiles(t *testing.T) {
+	requireChannelCI(t)
 	d, q := ciStoppedRun(t)
 	path := d.dir.Name()
 	check := func() { startOutput(t, 3, "", "ci", "collect", "--out", path) }

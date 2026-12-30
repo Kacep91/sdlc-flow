@@ -1,24 +1,5 @@
 package flow
 
-/*
-#include <copyfile.h>
-#include <fcntl.h>
-#include <stdlib.h>
-#include <stdio.h>
-#include <unistd.h>
-#include <sys/acl.h>
-#include <sys/stat.h>
-
-static int open_at(int dir, const char* path, int flags, mode_t mode) {
- return openat(dir, path, flags, mode);
-}
-static int exists_at(int dir, const char* path) {
- struct stat info;
- return fstatat(dir, path, &info, AT_SYMLINK_NOFOLLOW);
-}
-*/
-import "C"
-
 import (
 	"errors"
 	"fmt"
@@ -28,23 +9,15 @@ import (
 	"strings"
 	"syscall"
 	"unicode/utf8"
-	"unsafe"
 )
 
-const caseSensitiveVolume = C._PC_CASE_SENSITIVE
 const dirFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
 
-func openAt(dir *os.File, name string, flags int, mode uint32) (*os.File, error) {
-	p := C.CString(name)
-	defer C.free(unsafe.Pointer(p))
-	fd, err := C.open_at(C.int(dir.Fd()), p, C.int(flags|syscall.O_CLOEXEC), C.mode_t(mode))
-	if fd < 0 {
-		return nil, &os.PathError{Op: "openat", Path: name, Err: err}
-	}
-	return os.NewFile(uintptr(fd), name), nil
+func openDirectory(path string) (*os.File, error) {
+	return walkDirectory(path, nil)
 }
 
-func openDirectory(path string) (*os.File, error) {
+func walkDirectory(path string, check func(*os.File) error) (*os.File, error) {
 	if !filepath.IsAbs(path) || !utf8.ValidString(path) || strings.ContainsRune(path, 0) {
 		return nil, errors.New("invalid absolute directory path")
 	}
@@ -53,6 +26,12 @@ func openDirectory(path string) (*os.File, error) {
 		return nil, err
 	}
 	dir := os.NewFile(uintptr(fd), "/")
+	if check != nil {
+		if err := check(dir); err != nil {
+			dir.Close()
+			return nil, err
+		}
+	}
 	for _, part := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
 		if part == "" || part == "." {
 			continue
@@ -67,38 +46,113 @@ func openDirectory(path string) (*os.File, error) {
 			return nil, err
 		}
 		dir = next
+		if check != nil {
+			if err = check(dir); err != nil {
+				dir.Close()
+				return nil, err
+			}
+		}
 	}
 	return dir, nil
 }
 
 func openPrivate(path string) (*os.File, error) {
-	dir, err := openDirectory(path)
+	dir, err := openStorageDirectory(path)
 	if err != nil {
 		return nil, err
 	}
-	var info syscall.Stat_t
-	if err = syscall.Fstat(int(dir.Fd()), &info); err == nil && (int(info.Uid) != os.Geteuid() || info.Mode&07777 != 0700) {
-		err = errors.New("out must be owned and mode 0700")
-	}
-	if err != nil {
+	if err = requirePrivate(dir); err != nil {
 		dir.Close()
 		return nil, err
 	}
 	return dir, nil
 }
 
+func requirePrivate(dir *os.File) error {
+	var info syscall.Stat_t
+	if err := syscall.Fstat(int(dir.Fd()), &info); err != nil {
+		return err
+	}
+	if int(info.Uid) != os.Geteuid() || info.Mode&07777 != 0700 {
+		return errors.New("out must be owned and mode 0700")
+	}
+	return nil
+}
+
+func openStorageDirectory(path string) (*os.File, error) {
+	if !linuxPatchOnly {
+		return openDirectory(path)
+	}
+	return walkDirectory(path, func(dir *os.File) error {
+		var st syscall.Stat_t
+		if err := syscall.Fstat(int(dir.Fd()), &st); err != nil {
+			return err
+		}
+		// В /tmp и /var/tmp sticky bit не дает другим пользователям подменить наш каталог
+		if st.Uid != 0 && int(st.Uid) != os.Geteuid() || st.Mode&0022 != 0 && st.Mode&01000 == 0 {
+			return os.ErrPermission
+		}
+		return nil
+	})
+}
+
+var errOutChanged = errors.New("output directory changed")
+
+func verifyStorageDirectory(path string, pinned *os.File) error {
+	dir, err := openStorageDirectory(path)
+	if err != nil {
+		return errOutChanged
+	}
+	defer dir.Close()
+	current, err := dir.Stat()
+	old, oldErr := pinned.Stat()
+	if err != nil || oldErr != nil || !os.SameFile(current, old) {
+		return errOutChanged
+	}
+	return nil
+}
+
 func createOut(path string) error {
-	parent, err := openDirectory(filepath.Dir(path))
+	parent, err := openStorageDirectory(filepath.Dir(path))
 	if err != nil {
 		return err
 	}
 	defer parent.Close()
-	p := C.CString(filepath.Base(path))
-	defer C.free(unsafe.Pointer(p))
-	if n, err := C.mkdirat(C.int(parent.Fd()), p, 0700); n != 0 {
+	return createOutAt(parent, path)
+}
+
+func createOutAt(parent *os.File, path string) error {
+	if err := mkdirAt(parent, filepath.Base(path), 0700); err != nil {
 		return &os.PathError{Op: "mkdirat", Path: path, Err: err}
 	}
 	return parent.Sync()
+}
+
+func createRunOut(path string, parent *os.File) (*os.File, error) {
+	if parent == nil {
+		if err := createOut(path); err != nil {
+			return nil, err
+		}
+		return openPrivate(path)
+	}
+	if err := verifyStorageDirectory(filepath.Dir(path), parent); err != nil {
+		return nil, err
+	}
+	if err := createOutAt(parent, path); err != nil {
+		return nil, err
+	}
+	dir, err := openAt(parent, filepath.Base(path), dirFlags, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err = requirePrivate(dir); err == nil {
+		err = verifyStorageDirectory(path, dir)
+	}
+	if err != nil {
+		dir.Close()
+		return nil, err
+	}
+	return dir, nil
 }
 
 func syncDirectory(path string) error {
@@ -211,99 +265,9 @@ func (d *runDirectory) writeArtifact(name string, data []byte) error {
 
 func (d *runDirectory) sync() error { return d.dir.Sync() }
 
-func (d *runDirectory) exists(name string) (bool, error) {
-	p := C.CString(name)
-	defer C.free(unsafe.Pointer(p))
-	n, err := C.exists_at(C.int(d.dir.Fd()), p)
-	if n == 0 {
-		return true, nil
-	}
-	if errors.Is(err, syscall.ENOENT) {
-		return false, nil
-	}
-	return false, &os.PathError{Op: "fstatat", Path: name, Err: err}
-}
-
-func (d *runDirectory) unlink(name string) error {
-	p := C.CString(name)
-	defer C.free(unsafe.Pointer(p))
-	if n, err := C.unlinkat(C.int(d.dir.Fd()), p, 0); n != 0 {
-		return &os.PathError{Op: "unlinkat", Path: name, Err: err}
-	}
-	return nil
-}
-
-func (d *runDirectory) link(old, new string) error {
-	p, q := C.CString(old), C.CString(new)
-	defer C.free(unsafe.Pointer(p))
-	defer C.free(unsafe.Pointer(q))
-	fd := C.int(d.dir.Fd())
-	if n, err := C.linkat(fd, p, fd, q, 0); n != 0 {
-		return &os.LinkError{Op: "linkat", Old: old, New: new, Err: err}
-	}
-	return nil
-}
-
-func (d *runDirectory) rename(old, new string) error {
-	p, q := C.CString(old), C.CString(new)
-	defer C.free(unsafe.Pointer(p))
-	defer C.free(unsafe.Pointer(q))
-	fd := C.int(d.dir.Fd())
-	if n, err := C.renameat(fd, p, fd, q); n != 0 {
-		return &os.LinkError{Op: "renameat", Old: old, New: new, Err: err}
-	}
-	return nil
-}
-
-func (d *runDirectory) renameGuarded(old, new string, swap bool) error {
-	p, q := C.CString(old), C.CString(new)
-	defer C.free(unsafe.Pointer(p))
-	defer C.free(unsafe.Pointer(q))
-	fd, flags := C.int(d.dir.Fd()), C.uint(C.RENAME_EXCL)
-	if swap {
-		flags = C.RENAME_SWAP
-	}
-	if n, err := C.renameatx_np(fd, p, fd, q, flags); n != 0 {
-		return &os.LinkError{Op: "renameatx_np", Old: old, New: new, Err: err}
-	}
-	return nil
-}
-
 func (d *runDirectory) mkdir(name string) error {
-	p := C.CString(name)
-	defer C.free(unsafe.Pointer(p))
-	if n, err := C.mkdirat(C.int(d.dir.Fd()), p, 0755); n != 0 {
+	if err := mkdirAt(d.dir, name, 0755); err != nil {
 		return &os.PathError{Op: "mkdirat", Path: name, Err: err}
-	}
-	return nil
-}
-
-func (d *runDirectory) rmdir(name string) error {
-	p := C.CString(name)
-	defer C.free(unsafe.Pointer(p))
-	if n, err := C.unlinkat(C.int(d.dir.Fd()), p, C.AT_REMOVEDIR); n != 0 {
-		return &os.PathError{Op: "unlinkat", Path: name, Err: err}
-	}
-	return nil
-}
-
-func copyFileMetadata(src, dst *os.File) error {
-	from, to := C.int(src.Fd()), C.int(dst.Fd())
-	// COPYFILE_ACL объединяет права исходника с унаследованными.
-	// До записи данных заменяем ACL целиком, даже если у исходника его нет
-	acl, err := C.acl_get_fd_np(from, C.ACL_TYPE_EXTENDED)
-	if acl == nil && errors.Is(err, syscall.ENOENT) {
-		acl, err = C.acl_init(0)
-	}
-	if acl == nil {
-		return err
-	}
-	defer C.acl_free(unsafe.Pointer(acl))
-	if n, err := C.acl_set_fd_np(to, acl, C.ACL_TYPE_EXTENDED); n != 0 {
-		return &os.PathError{Op: "acl_set_fd_np", Path: dst.Name(), Err: err}
-	}
-	if n, err := C.fcopyfile(from, to, nil, C.COPYFILE_STAT|C.COPYFILE_XATTR); n != 0 {
-		return &os.PathError{Op: "fcopyfile", Path: src.Name(), Err: err}
 	}
 	return nil
 }
